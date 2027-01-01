@@ -1,8 +1,8 @@
-package app.rocat.scripting.rhino
+package app.rocat.scripting.api
 
 /**
- * The auto-injected **universal core wrapper** (Tahap 22.1). `[RhinoScriptEngine]`
- * evaluates this into every fresh Rhino scope *before* any user script runs, exposing
+ * The auto-injected **universal core wrapper** (Tahap 22.1). `The script engines`
+ * evaluates this into every fresh engine scope *before* any user script runs, exposing
  * the ergonomic global `RoCat` object:
  *
  * - `RoCat.render(items)` — accepts a single UI descriptor or an array of them and

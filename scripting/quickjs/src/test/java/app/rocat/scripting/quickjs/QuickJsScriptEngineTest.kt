@@ -1,0 +1,370 @@
+package app.rocat.scripting.quickjs
+
+import app.rocat.scripting.api.FetchResult
+import app.rocat.scripting.api.ScriptBrowserBridge
+import app.rocat.scripting.api.ScriptResult
+import app.rocat.scripting.api.ScriptSettingsBridge
+import app.rocat.scripting.api.ScriptUiBridge
+import app.rocat.scripting.api.model.DefaultScriptEnvironment
+import app.rocat.scripting.api.model.Script
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.util.concurrent.TimeUnit
+
+class QuickJsScriptEngineTest {
+
+    private lateinit var server: MockWebServer
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+    private val engine = QuickJsScriptEngine(client)
+    private val environment = DefaultScriptEnvironment(
+        fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+    )
+
+    private fun script(source: String) = Script(id = "test", name = "test.js", source = source)
+
+    private fun successValue(result: ScriptResult): String {
+        assertTrue("expected Success, got $result", result is ScriptResult.Success)
+        return (result as ScriptResult.Success).value
+    }
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `modern syntax async class optional chaining spread`() = runBlocking {
+        val source = """
+            class Greeter {
+                constructor(name) { this.name = name; }
+                greet() { return "halo " + (this.name ?? "dunia"); }
+            }
+            async function main() {
+                const parts = [..."abc"];
+                const maybe = { deep: { value: parts.join("") } };
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                return new Greeter(maybe?.deep?.value).greet();
+            }
+        """.trimIndent()
+        assertEquals("halo abc", successValue(engine.execute(script(source), environment)))
+    }
+
+    @Test
+    fun `last expression when no main`() = runBlocking {
+        assertEquals("42", successValue(engine.execute(script("1 + 41"), environment)))
+    }
+
+    @Test
+    fun `top level await in module with builtin import`() = runBlocking {
+        val source = """
+            import { createHash } from "crypto";
+            const digest = createHash("sha256").update("abc").digest("hex");
+            const delayed = await new Promise((resolve) => setTimeout(() => resolve("ok"), 10));
+            returns(digest + ":" + delayed);
+        """.trimIndent()
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad:ok",
+            successValue(engine.execute(script(source), environment)),
+        )
+    }
+
+    @Test
+    fun `unknown module import fails with clear error`() = runBlocking {
+        val result = engine.execute(
+            script("""import fs from "fs"; returns(typeof fs);"""),
+            environment,
+        )
+        assertTrue(result is ScriptResult.Failure)
+        assertTrue((result as ScriptResult.Failure).error.contains("fs"))
+        assertTrue(result.error.contains("ZIP"))
+    }
+
+    @Test
+    fun `sync fetch compatible and fetchAsync promise`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"hello":"world"}"""),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody("created"),
+        )
+        val url = server.url("/data").toString()
+        val source = """
+            async function main() {
+                const sync = fetch("$url");
+                const asyncRes = await fetchAsync("$url", { method: "POST", body: { a: 1 } });
+                return sync.status + ":" + sync.json().hello + ":" + asyncRes.status + ":" + asyncRes.text();
+            }
+        """.trimIndent()
+        assertEquals("200:world:201:created", successValue(engine.execute(script(source), environment)))
+        server.takeRequest()
+        val post = server.takeRequest()
+        assertEquals("POST", post.method)
+        assertEquals("""{"a":1}""", post.body.readUtf8())
+    }
+
+    @Test
+    fun `console timers buffer url require crypto`() = runBlocking {
+        val logs = mutableListOf<String>()
+        val ui = FakeUi(logs)
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            ui = ui,
+        )
+        val source = """
+            async function main() {
+                console.log("mulai", { step: 1 });
+                const buf = Buffer.from("héllo", "utf8");
+                const roundTrip = Buffer.from(buf.toString("base64"), "base64").toString("utf8");
+                const url = new URL("https://example.com:8443/path?q=1&q=2#frag");
+                const uuid = require("node:crypto").randomUUID();
+                let ticks = 0;
+                await new Promise((resolve) => {
+                    const id = setInterval(() => {
+                        ticks++;
+                        if (ticks === 3) { clearInterval(id); resolve(); }
+                    }, 5);
+                });
+                return [roundTrip, url.host, url.searchParams.getAll("q").join(","), uuid.length, ticks].join("|");
+            }
+        """.trimIndent()
+        assertEquals(
+            "héllo|example.com:8443|1,2|36|3",
+            successValue(engine.execute(script(source), env)),
+        )
+        assertTrue(logs.any { it.contains("mulai") })
+    }
+
+    @Test
+    fun `require relative file gives clear zip error`() = runBlocking {
+        val result = engine.execute(
+            script("""async function main() { return typeof require("./lib/x"); }"""),
+            environment,
+        )
+        assertTrue(result is ScriptResult.Failure)
+        assertTrue((result as ScriptResult.Failure).error.contains("ZIP"))
+    }
+
+    @Test
+    fun `legacy template script onLaunch and button handler`() = runBlocking {
+        val logs = mutableListOf<String>()
+        val ui = FakeUi(logs)
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            ui = ui,
+        )
+        val source = """
+            function onLaunch() {
+                RoCat.render([
+                    { type: "clear" },
+                    { type: "input", id: "query", hint: "Cari..." },
+                    { type: "button", label: "Cari", fn: "doSearch" }
+                ]);
+            }
+            async function doSearch(inputs) {
+                RoCatUI.log("mencari " + inputs.query);
+                return { query: inputs.query };
+            }
+        """.trimIndent()
+        val launch = engine.invokeNamedFunction(script(source), env, "onLaunch", emptyMap())
+        assertEquals("", successValue(launch))
+        assertTrue(ui.calls.contains("clear"))
+        assertTrue(ui.calls.contains("addInput:query"))
+        assertTrue(ui.calls.contains("addButton:Cari:doSearch"))
+
+        val search = engine.invokeNamedFunction(
+            script(source), env, "doSearch", mapOf("query" to "anime"),
+        )
+        assertEquals("""{"query":"anime"}""", successValue(search))
+        assertTrue(logs.contains("mencari anime"))
+    }
+
+    @Test
+    fun `rocatdom parse and find`() = runBlocking {
+        val source = """
+            async function main() {
+                const doc = RoCatDOM.parse('<div><a href="/x">Satu</a><a href="/y">Dua</a></div>');
+                const links = doc.find("a");
+                return links.length + ":" + links[1].text + ":" + links[1].attr("href") +
+                    ":" + RoCatDOM.selectText('<h1>Judul</h1>', "h1");
+            }
+        """.trimIndent()
+        assertEquals("2:Dua:/y:Judul", successValue(engine.execute(script(source), environment)))
+    }
+
+    @Test
+    fun `page bridge and serialized pageAsync`() = runBlocking {
+        val browser = FakeBrowser()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            browser = browser,
+        )
+        val source = """
+            async function main() {
+                page.goto("https://example.com/login");
+                page.fill("#user", "rocky");
+                const results = await Promise.all([
+                    pageAsync.click("#submit"),
+                    pageAsync.url()
+                ]);
+                return browserState();
+            }
+            function browserState() {
+                return RoCatPage.url() + "|" + RoCatPage.evaluate("document.title");
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://example.com/login|Login Page",
+            successValue(engine.execute(script(source), env)),
+        )
+        assertTrue(browser.calls.contains("open:https://example.com/login"))
+        assertTrue(browser.calls.contains("click:#submit"))
+    }
+
+    @Test
+    fun `settings and storage`() = runBlocking {
+        val settings = FakeSettings()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            settings = settings,
+        )
+        val source = """
+            async function main() {
+                const before = RoCat.settings.quality + ":" + RoCat.settings.enabled;
+                RoCat.settings.set("quality", "720p");
+                RoCat.storage.set("bookmark", "chapter-9");
+                return before + "|" + RoCat.settings.quality + "|" + RoCat.storage.get("bookmark");
+            }
+        """.trimIndent()
+        assertEquals(
+            "1080p:true|720p|chapter-9",
+            successValue(engine.execute(script(source), env)),
+        )
+        assertEquals("720p", settings.values["quality"])
+    }
+
+    @Test
+    fun `watchdog interrupts infinite loop but not async waiting`() = runBlocking {
+        val fastEngine = QuickJsScriptEngine(client, cpuTimeoutMillis = 500)
+        val loop = fastEngine.execute(script("while (true) {}"), environment)
+        assertTrue(loop is ScriptResult.Failure)
+        assertTrue((loop as ScriptResult.Failure).error.contains("CPU limit"))
+
+        // Waiting longer than the CPU budget on a timer must survive.
+        val waiting = fastEngine.execute(
+            script(
+                """
+                async function main() {
+                    await new Promise((resolve) => setTimeout(resolve, 1200));
+                    return "selesai";
+                }
+                """.trimIndent(),
+            ),
+            environment,
+        )
+        assertEquals("selesai", successValue(waiting))
+    }
+
+    @Test
+    fun `js error reports file and line`() = runBlocking {
+        val result = engine.execute(
+            script("async function main() {\n    throw new Error('boom');\n}"),
+            environment,
+        )
+        assertTrue(result is ScriptResult.Failure)
+        val error = (result as ScriptResult.Failure).error
+        assertTrue(error.contains("boom"))
+        assertTrue(error.contains("test.js:2"))
+    }
+
+    @Test
+    fun `missing function is a failure not a crash`() = runBlocking {
+        val result = engine.invokeFunction(script("function ada() {}"), environment, "tidakAda")
+        assertTrue(result is ScriptResult.Failure)
+        assertTrue((result as ScriptResult.Failure).error.contains("tidakAda"))
+    }
+
+    private class FakeUi(private val logs: MutableList<String>) : ScriptUiBridge {
+        val calls = mutableListOf<String>()
+        override fun addInput(id: String, hint: String) { calls += "addInput:$id" }
+        override fun addButton(label: String, functionName: String) {
+            calls += "addButton:$label:$functionName"
+        }
+        override fun thumbnailPreview(url: String) { calls += "thumbnailPreview" }
+        override fun videoPreview(url: String) { calls += "videoPreview" }
+        override fun addImage(url: String, title: String, allowDownload: Boolean, headers: Map<String, String>) {
+            calls += "addImage"
+        }
+        override fun addVideo(
+            url: String, title: String, isStreamHls: Boolean,
+            allowDownload: Boolean, headers: Map<String, String>,
+        ) { calls += "addVideo" }
+        override fun clear() { calls += "clear" }
+        override fun addGrid(
+            columns: Int, itemsJsonString: String, onClickFunction: String,
+            headers: Map<String, String>,
+        ) { calls += "addGrid" }
+        override fun log(text: String) { logs += text }
+        override fun saveFile(fileName: String, content: String, mimeType: String): String =
+            "content://fake/$fileName"
+    }
+
+    private class FakeBrowser : ScriptBrowserBridge {
+        val calls = mutableListOf<String>()
+        private var currentUrl = ""
+        override fun open(url: String, timeoutMs: Long): Boolean {
+            calls += "open:$url"
+            currentUrl = url
+            return true
+        }
+        override fun type(selector: String, text: String): Boolean {
+            calls += "type:$selector:$text"
+            return true
+        }
+        override fun click(selector: String): Boolean {
+            calls += "click:$selector"
+            return true
+        }
+        override fun waitForSelector(selector: String, timeoutMs: Long): Boolean = true
+        override fun evaluate(script: String): String = "\"Login Page\""
+        override fun getHtml(): String = "<html><title>Login Page</title></html>"
+        override fun close() { calls += "close" }
+        override fun url(): String = currentUrl
+        override fun title(): String = "Login Page"
+        override fun sleep(ms: Long): Boolean {
+            Thread.sleep(ms)
+            return true
+        }
+    }
+
+    private class FakeSettings : ScriptSettingsBridge {
+        val values = mutableMapOf("quality" to "1080p", "enabled" to "true")
+        private val storage = mutableMapOf<String, String>()
+        override fun snapshot(): Map<String, String> = values.toMap()
+        override fun types(): Map<String, String> =
+            mapOf("quality" to "string", "enabled" to "boolean")
+        override fun setValue(key: String, value: String) { values[key] = value }
+        override fun storageSet(key: String, value: String) { storage[key] = value }
+        override fun storageGet(key: String): String? = storage[key]
+        override fun storageRemove(key: String) { storage.remove(key) }
+        override fun storageClear() { storage.clear() }
+    }
+}

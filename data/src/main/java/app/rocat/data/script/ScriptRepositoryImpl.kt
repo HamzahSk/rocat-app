@@ -12,6 +12,8 @@ import app.rocat.scripting.api.ScriptSettingsBridge
 import app.rocat.scripting.api.model.DefaultScriptEnvironment
 import app.rocat.scripting.api.model.Script
 import app.rocat.scripting.api.network.scriptFetch
+import app.rocat.scripting.api.RoutingScriptEngine
+import app.rocat.scripting.quickjs.QuickJsScriptEngine
 import app.rocat.scripting.rhino.RhinoScriptEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,7 +106,9 @@ class ScriptRepositoryImpl(
 }
 
 /**
- * Wires the [RhinoScriptEngine] together with a network-backed [ScriptEnvironment].
+ * Wires the dual script engines together with a network-backed [ScriptEnvironment]:
+ * Rhino for legacy scripts, QuickJS for modern syntax/async/modules, routed per
+ * script by [RoutingScriptEngine] (`// @engine` metadata or syntax detection).
  * Every request made from script code goes through the app's OkHttp stack via the
  * shared [scriptFetch] helper (same interceptors/cookie jar as the rest of the app).
  *
@@ -121,7 +125,7 @@ class ScriptManager(
     private var lastFingerprint: String? = null
 
     @Volatile
-    private var currentEngine: RhinoScriptEngine? = null
+    private var currentEngine: ScriptEngine? = null
 
     @Volatile
     private var fetchImpl: (suspend (String, String, Map<String, String>, String?) -> FetchResult)? = null
@@ -133,7 +137,10 @@ class ScriptManager(
         if (currentEngine != null && lastFingerprint == fingerprint) return
         lastFingerprint = fingerprint
         val scriptClient: OkHttpClient = networkHelper.newScriptClient()
-        currentEngine = RhinoScriptEngine(scriptClient)
+        currentEngine = RoutingScriptEngine(
+            legacy = RhinoScriptEngine(scriptClient),
+            modern = QuickJsScriptEngine(scriptClient),
+        )
         fetchImpl = { url: String, method: String, headers: Map<String, String>, body: String? ->
             scriptClient.scriptFetch(url, method, headers, body)
         }

@@ -1,8 +1,8 @@
-package app.rocat.scripting.rhino
+package app.rocat.scripting.api
 
 /**
  * The auto-injected **general-purpose browser automation polyfill** (Tahap 25).
- * `[RhinoScriptEngine]` evaluates this into every fresh Rhino scope **after** the
+ * `The script engines` evaluates this into every fresh engine scope **after** the
  * low-level `RoCatPage` native bridge and **before** any user script runs, exposing the
  * ergonomic global `RoCatBrowser` object with a Playwright/Puppeteer-like surface:
  *

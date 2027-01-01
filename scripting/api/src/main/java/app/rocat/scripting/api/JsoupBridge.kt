@@ -1,4 +1,4 @@
-package app.rocat.scripting.rhino
+package app.rocat.scripting.api
 
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
