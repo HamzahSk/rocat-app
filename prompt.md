@@ -1,3 +1,25 @@
+# Status implementasi (engine upgrade QuickJS)
+
+Sudah terpenuhi oleh upgrade engine dual-engine (Rhino legacy + QuickJS modern):
+
+- Deteksi mode otomatis berbasis sintaks modern + override `// @engine quickjs|rhino`
+  (pengganti `// @mode` di bawah; `@mode` belum diimplementasikan).
+- Sintaks modern penuh di QuickJS: async/await, class, optional chaining,
+  ES Modules + top-level await (impor builtin shim; file relatif menyusul ZIP).
+- Shim Node builtin: `require('crypto'|'https'|'http'|'buffer'|'url'|'util'|...)`,
+  `Buffer`, `URL`, `console`, timer, `process.nextTick`. Ini shim, bukan Node penuh.
+- Watchdog CPU terpisah dari penantian async + batas wall-clock + memori.
+- Dokumentasi engine modern di `DOCS_SCRIPTING.md` Bab 0.
+
+Belum terpenuhi (tahap berikutnya):
+
+- Exec tab khusus + input history Exec.
+- Header/footer canvas + penempatan tombol (`RoCatUI.setHeader/setFooter`).
+- Paket script ZIP multi-file + `require` file relatif.
+- Contoh Exec `rudder.chat`.
+
+---
+
 Read "DOCS_SCRIPTING.md" first and inspect the existing implementation before making changes.
 
 Goal

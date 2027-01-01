@@ -9,8 +9,19 @@ sinkron berbasis OkHttp, dan integrasi Media3/ExoPlayer untuk pemutaran HLS.
 
 ## Ringkasan Eksekusi & Linguistik
 
-Skrip RoCat adalah **JavaScript murni** yang dijalankan oleh mesin **Rhino 1.7.15**
-dalam mode interpretasi. Dua konsekuensi penting:
+RoCat menjalankan **dua mesin JavaScript** (dual-engine):
+
+- **QuickJS (modern)** — untuk skrip dengan sintaks modern: `async`/`await`,
+  `class`, optional chaining `?.`, nullish `??`, spread, ES Modules +
+  top-level await, timer, `console`, dan shim Node (`require('crypto')` dll).
+  Lihat **Bab 0** di bawah.
+- **Rhino 1.7.15 (legacy)** — skrip lama tanpa sintaks modern tetap berjalan
+  persis seperti sebelumnya, dalam mode interpretasi sinkron.
+
+Pemilihan mesin otomatis per skrip, atau paksa lewat metadata
+`// @engine quickjs` / `// @engine rhino` (lihat Bab 0.1).
+
+### Batasan mesin legacy (Rhino)
 
 | Hal | Fakta |
 |-----|-------|
@@ -34,6 +45,86 @@ Global yang tersedia di setiap skrip:
   `page` = facade global praktis yang mengendalikan satu tab WebView tersembunyi;
   Tahap 30: `page.click` memakai **tap native** MotionEvent, bukan JS `el.click()`).
 - `JSON`, `Math`, `String`, `encodeURIComponent`, dll. — standar JS.
+
+---
+
+## 0. Engine Modern (QuickJS)
+
+### 0.1 Pemilihan engine
+
+| Cara | Hasil |
+|------|-------|
+| `// @engine quickjs` atau `// @engine modern` | QuickJS |
+| `// @engine rhino` atau `// @engine legacy` | Rhino |
+| Tanpa metadata, ada sintaks modern (`import`/`export` top-level, `async function`, `await`, `class`, `?.`, `??`) | QuickJS |
+| Tanpa metadata, tanpa sintaks modern | Rhino (perilaku lama, tidak berubah) |
+
+Token modern di dalam string/komentar tidak memicu pindah engine.
+
+### 0.2 Yang didukung di QuickJS
+
+- Sintaks ES2025 hampir penuh: `async`/`await`, `class`, spread/rest,
+  destructuring, optional chaining, template literal, generator, `Promise`.
+- `async function main(...)` dan handler tombol `async` — hasil Promise
+  di-await engine; nilai return menjadi hasil eksekusi (objek/array
+  di-JSON-kan). Skrip tanpa `main` mengembalikan nilai ekspresi terakhir.
+- ES Modules: `import`/`export` + top-level await. Yang bisa diimpor saat
+  ini hanya **builtin shim** (`crypto`, `buffer`, `url`, `util`, `http`,
+  `https`, `events`, `path`, `querystring`, `assert`, `timers`, `process`,
+  dengan atau tanpa awalan `node:`), contoh
+  `import { createHash } from "crypto";`. Impor file relatif
+  (`import x from "./lib/x.js"`) **belum** tersedia — menyusul bersama paket
+  script ZIP; saat ini error-nya jelas, bukan crash. Hasil skrip modul
+  dikirim lewat `returns(nilai)` atau return `main`.
+- Global modern: `console.log/info/warn/error` (ke log Canvas),
+  `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/`setImmediate`,
+  `queueMicrotask`, `atob`/`btoa`, `TextEncoder`/`TextDecoder`, `URL`,
+  `URLSearchParams`, `Buffer` (di atas `Uint8Array`: `from`/`alloc`/`concat`,
+  `toString('base64'|'hex'|'utf8')`), `process` (`env`, `nextTick`, `argv`),
+  `crypto.randomUUID()` / `crypto.getRandomValues()`.
+- `require()` CommonJS untuk builtin yang sama: `crypto`
+  (`createHash`/`createHmac`/`randomBytes`/`randomUUID`), `https`/`http`
+  (`request`/`get` gaya callback di atas OkHttp), `buffer`, `url`, `util`
+  (`format`/`promisify`/`inspect`), `events`, `path`, `querystring`,
+  `assert`, `timers`. Ini **shim, bukan Node.js penuh**: tidak ada `fs`,
+  `net`, `child_process`, atau paket npm. `require('./file')` memberi error
+  jelas sampai paket ZIP tiba.
+- Semua API RoCat yang sama seperti Rhino: `RoCatUI.*`, `RoCat.render`,
+  `RoCatDOM`, `RoCatPage`, `RoCatBrowser`/`page`, `RoCat.settings`,
+  `RoCat.storage`, `RoCat.saveHistory`/`clearHistory`/`openSettings`.
+  Tambahan: `pageAsync.*` dan `RoCatPageAsync.*` — versi Promise dari API
+  page yang **terserialisasi** (antre satu-satu), aman dipakai dengan
+  `Promise.all` tanpa rebutan satu WebView.
+
+### 0.3 fetch sinkron vs fetchAsync
+
+`fetch()` tetap **sinkron** seperti di Rhino (mengembalikan Response
+langsung: `status`, `statusText`, `ok`, `url`, `body`, `error`, `headers`,
+`text()`, `json()`) agar skrip lama tidak patah. Skrip modern sebaiknya
+memakai `fetchAsync(url, options)` yang mengembalikan Promise dengan bentuk
+Response yang sama:
+
+```javascript
+async function main() {
+    const res = await fetchAsync("https://example.com/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: { q: "anime" }   // objek otomatis di-JSON-kan
+    });
+    return res.json();
+}
+```
+
+### 0.4 Watchdog engine modern
+
+- Batas CPU: eksekusi JS murni terus-menerus tanpa menyerahkan kontrol
+  (tanpa `await`, timer, fetch, atau panggilan host lain) diinterupsi
+  setelah ±30 detik — `while(true){}` tidak menggantung app.
+- Menunggu `fetchAsync`, `setTimeout`, polling OTP, atau operasi `page`
+  **tidak** dihitung sebagai CPU, jadi task panjang yang menunggu tetap
+  hidup. Batas keseluruhan task (wall-clock) 30 menit.
+- Batas memori runtime 128 MB. Error JS dilaporkan dengan `file:line`
+  bila tersedia dan tidak pernah menutup app.
 
 ---
 
