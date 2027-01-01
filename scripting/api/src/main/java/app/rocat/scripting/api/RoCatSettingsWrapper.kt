@@ -60,6 +60,14 @@ const val RO_CAT_SETTINGS_WRAPPER_JS: String = """
         remove: function (key) { var b = bridge(); if (b) { try { b.storageRemove(String(key)); } catch (e) {} } },
         clear: function () { var b = bridge(); if (b) { try { b.storageClear(); } catch (e) {} } }
     };
+    // Encrypted-at-rest twin of RoCat.storage (host: Android Keystore
+    // AES-GCM, per script). get() returns null when absent or tampered.
+    RoCat.secureStorage = {
+        set: function (key, value) { var b = bridge(); if (b && b.secureSet) { try { b.secureSet(String(key), String(value)); } catch (e) {} } },
+        get: function (key) { var b = bridge(); if (!b || !b.secureGet) return null; try { var v = b.secureGet(String(key)); return (v === undefined) ? null : v; } catch (e) { return null; } },
+        remove: function (key) { var b = bridge(); if (b && b.secureRemove) { try { b.secureRemove(String(key)); } catch (e) {} } },
+        clear: function () { var b = bridge(); if (b && b.secureClear) { try { b.secureClear(); } catch (e) {} } }
+    };
     RoCat.onSettingsChanged = function (fn) {
         if (typeof fn === "function") callbacks.push(fn);
     };

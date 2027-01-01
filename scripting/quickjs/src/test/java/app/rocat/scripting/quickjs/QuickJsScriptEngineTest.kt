@@ -262,6 +262,98 @@ class QuickJsScriptEngineTest {
     }
 
     @Test
+    fun `secure storage sync set get remove clear`() = runBlocking {
+        val settings = FakeSettings()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            settings = settings,
+        )
+        val source = """
+            async function main() {
+                const missing = RoCat.secureStorage.get("token");
+                RoCat.secureStorage.set("token", "s3cret");
+                const got = RoCat.secureStorage.get("token");
+                RoCat.secureStorage.remove("token");
+                const afterRemove = RoCat.secureStorage.get("token");
+                RoCat.secureStorage.set("a", "1");
+                RoCat.secureStorage.clear();
+                return [String(missing), got, String(afterRemove), String(RoCat.secureStorage.get("a"))].join("|");
+            }
+        """.trimIndent()
+        assertEquals("null|s3cret|null|null", successValue(engine.execute(script(source), env)))
+        assertTrue(settings.secure.isEmpty())
+    }
+
+    @Test
+    fun `page show hide sync and pageAsync promises`() = runBlocking {
+        val browser = FakeBrowser()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            browser = browser,
+            settings = FakeSettings(),
+        )
+        val source = """
+            async function main() {
+                const shown = page.show();
+                const visible = RoCatPage.isVisible();
+                const hidden = page.hide();
+                const asyncShown = await pageAsync.show();
+                const waited = await pageAsync.waitForUser(1234);
+                const asyncHidden = await pageAsync.hide();
+                return [shown, visible, hidden, asyncShown, waited, asyncHidden].join("|");
+            }
+        """.trimIndent()
+        assertEquals(
+            "true|true|true|true|done|true",
+            successValue(engine.execute(script(source), env)),
+        )
+        assertTrue(browser.calls.contains("waitForUser:1234"))
+    }
+
+    @Test
+    fun `rocat browser open visible flow`() = runBlocking {
+        val browser = FakeBrowser()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            browser = browser,
+            settings = FakeSettings(),
+        )
+        val source = """
+            async function main() {
+                const b = await RoCat.browser.open("https://example.com/login");
+                const parts = [];
+                parts.push(await b.url());
+                parts.push(await b.fill("#user", "rocky"));
+                parts.push(await b.type("#pass", "pw"));
+                parts.push(await b.evaluate("1 + 2"));
+                const cookies = await b.cookies();
+                parts.push(cookies[0].name + "=" + cookies[0].value + "@" + cookies[0].domain + cookies[0].path);
+                parts.push(await b.waitForSelector("#go", 1000));
+                parts.push(await b.click("#go"));
+                parts.push(await b.waitForUrl("dashboard", 2000));
+                parts.push(await b.waitForUrl("example\\.com/dash.*", 2000));
+                parts.push(await b.waitForUrl("tidak-ada", 300));
+                parts.push(await b.screenshot());
+                parts.push(await b.waitForUser(5000));
+                parts.push(await RoCat.browser.hide());
+                parts.push(await RoCat.browser.show());
+                parts.push(await RoCat.browser.waitForUser(5000));
+                const again = await b.goto("https://example.com/other");
+                parts.push(again === b);
+                parts.push(await b.close());
+                return parts.join("|");
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://example.com/login|true|true|3|sid=abc@example.com/|true|true|" +
+                "true|true|false|/tmp/shot.png|done|true|true|done|true|true",
+            successValue(engine.execute(script(source), env)),
+        )
+        // open() shows the overlay before navigating.
+        assertTrue(browser.calls.indexOf("show") in 0 until browser.calls.indexOf("open:https://example.com/login"))
+    }
+
+    @Test
     fun `watchdog interrupts infinite loop but not async waiting`() = runBlocking {
         val fastEngine = QuickJsScriptEngine(client, cpuTimeoutMillis = 500)
         val loop = fastEngine.execute(script("while (true) {}"), environment)
@@ -330,6 +422,8 @@ class QuickJsScriptEngineTest {
     private class FakeBrowser : ScriptBrowserBridge {
         val calls = mutableListOf<String>()
         private var currentUrl = ""
+        private var visible = false
+        var userWaitResult = "done"
         override fun open(url: String, timeoutMs: Long): Boolean {
             calls += "open:$url"
             currentUrl = url
@@ -341,23 +435,42 @@ class QuickJsScriptEngineTest {
         }
         override fun click(selector: String): Boolean {
             calls += "click:$selector"
+            if (selector == "#go") currentUrl = "https://example.com/dashboard"
             return true
         }
         override fun waitForSelector(selector: String, timeoutMs: Long): Boolean = true
-        override fun evaluate(script: String): String = "\"Login Page\""
+        override fun evaluate(script: String): String = when {
+            script.contains("querySelector") && script.contains("!== null") -> "true"
+            script.contains("querySelector") -> "{\"success\":true}"
+            script.contains("document.title") -> "\"Login Page\""
+            script.contains("1 + 2") || script.contains("1+2") -> "3"
+            else -> "\"Login Page\""
+        }
         override fun getHtml(): String = "<html><title>Login Page</title></html>"
-        override fun close() { calls += "close" }
+        override fun close() { calls += "close"; visible = false }
         override fun url(): String = currentUrl
         override fun title(): String = "Login Page"
         override fun sleep(ms: Long): Boolean {
             Thread.sleep(ms)
             return true
         }
+        override fun getCookies(): String =
+            "[{\"name\":\"sid\",\"value\":\"abc\",\"domain\":\"example.com\",\"path\":\"/\"}]"
+        override fun screenshot(path: String, quality: Int): String = "/tmp/shot.png"
+        override fun show(): Boolean { calls += "show"; visible = true; return true }
+        override fun hide(): Boolean { calls += "hide"; visible = false; return true }
+        override fun isVisible(): Boolean = visible
+        override fun waitForUser(timeoutMs: Long): String {
+            calls += "waitForUser:$timeoutMs"
+            visible = false
+            return userWaitResult
+        }
     }
 
     private class FakeSettings : ScriptSettingsBridge {
         val values = mutableMapOf("quality" to "1080p", "enabled" to "true")
         private val storage = mutableMapOf<String, String>()
+        val secure = mutableMapOf<String, String>()
         override fun snapshot(): Map<String, String> = values.toMap()
         override fun types(): Map<String, String> =
             mapOf("quality" to "string", "enabled" to "boolean")
@@ -366,5 +479,9 @@ class QuickJsScriptEngineTest {
         override fun storageGet(key: String): String? = storage[key]
         override fun storageRemove(key: String) { storage.remove(key) }
         override fun storageClear() { storage.clear() }
+        override fun secureSet(key: String, value: String) { secure[key] = value }
+        override fun secureGet(key: String): String? = secure[key]
+        override fun secureRemove(key: String) { secure.remove(key) }
+        override fun secureClear() { secure.clear() }
     }
 }

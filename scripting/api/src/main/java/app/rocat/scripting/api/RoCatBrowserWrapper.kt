@@ -379,6 +379,26 @@ var RoCatBrowser = (function () {
         if (hasPage()) RoCatPage.close();
     };
 
+    // Visible WebView: same page, shown as an overlay for manual steps
+    // (captcha/login). Show/hide never reloads; waitForUser blocks the
+    // script thread until Selesai/Batal/timeout and hides again on return.
+    Page.prototype.show = function () {
+        return (hasPage() && RoCatPage.show) ? RoCatPage.show() === true : false;
+    };
+
+    Page.prototype.hide = function () {
+        return (hasPage() && RoCatPage.hide) ? RoCatPage.hide() === true : false;
+    };
+
+    Page.prototype.isVisible = function () {
+        return (hasPage() && RoCatPage.isVisible) ? RoCatPage.isVisible() === true : false;
+    };
+
+    Page.prototype.waitForUser = function (timeoutMs) {
+        if (!hasPage() || !RoCatPage.waitForUser) return "timeout";
+        return RoCatPage.waitForUser((typeof timeoutMs === "number") ? timeoutMs : 300000);
+    };
+
     // ============ Browser Class ============
 
     function Browser() {
@@ -474,7 +494,101 @@ var page = (function () {
         goForward: function () { return current().goForward(); },
         reload: function () { return current().reload(); },
         stop: function () { return current().stop(); },
-        close: function () { return current().close(); }
+        close: function () { return current().close(); },
+        show: function () { return current().show(); },
+        hide: function () { return current().hide(); },
+        isVisible: function () { return current().isVisible(); },
+        waitForUser: function (timeoutMs) { return current().waitForUser(timeoutMs); }
+    };
+})();
+
+// RoCat.browser — async visible-browser API for modern (QuickJS) scripts.
+// Built on the serialized pageAsync queue, so it never races pageAsync or
+// itself on the single shared WebView. In Rhino (no Promise/pageAsync, and
+// this wrapper runs before RoCat exists) it stays undefined; Rhino scripts
+// use the synchronous page.show()/hide()/waitForUser() above.
+// open(url, options) shows the overlay first, then navigates, and resolves
+// the browser object. fill/type/click/waitForSelector/waitForUrl resolve
+// booleans (timeouts resolve false, they do not throw); goto resolves the
+// browser object for chaining; evaluate resolves the page value; cookies
+// resolves [{name, value, domain, path, ...}]; url/screenshot resolve
+// strings; waitForUser resolves "done" | "cancelled" | "timeout".
+(function () {
+    if (typeof RoCat === "undefined" || typeof Promise === "undefined" ||
+            typeof pageAsync === "undefined" || typeof RoCatPageAsync === "undefined") {
+        return;
+    }
+    function successOf(res) {
+        if (typeof res === "boolean") return res;
+        if (res && typeof res === "object" && "success" in res) return res.success === true;
+        return true;
+    }
+    function makeBrowser() {
+        var browser = {
+            goto: function (url, options) {
+                return pageAsync.goto(url, options || {}).then(function () { return browser; });
+            },
+            fill: function (selector, text) {
+                return pageAsync.fill(selector, text).then(successOf);
+            },
+            type: function (selector, text) {
+                return RoCatPageAsync.type(selector, text).then(successOf);
+            },
+            click: function (selector) {
+                return pageAsync.click(selector).then(successOf);
+            },
+            evaluate: function (js) {
+                return pageAsync.evaluate(String(js));
+            },
+            cookies: function () {
+                return pageAsync.cookies();
+            },
+            waitForSelector: function (selector, timeoutMs) {
+                return pageAsync.waitForSelector(selector, timeoutMs).then(
+                    function () { return true; },
+                    function () { return false; }
+                );
+            },
+            waitForUrl: function (pattern, timeoutMs) {
+                var timeout = (typeof timeoutMs === "number") ? timeoutMs : 30000;
+                var deadline = Date.now() + timeout;
+                var pat = String(pattern || "");
+                function matches(u) {
+                    if (!u) return false;
+                    if (pat && u.indexOf(pat) >= 0) return true;
+                    try { return new RegExp(pat).test(u); } catch (e) { return false; }
+                }
+                function poll() {
+                    return pageAsync.url().then(function (u) {
+                        if (matches(u)) return true;
+                        if (Date.now() >= deadline) return false;
+                        return new Promise(function (resolve) { setTimeout(resolve, 250); }).then(poll);
+                    });
+                }
+                return poll();
+            },
+            url: function () { return pageAsync.url(); },
+            screenshot: function (options) { return pageAsync.screenshot(options); },
+            show: function () { return pageAsync.show(); },
+            hide: function () { return pageAsync.hide(); },
+            waitForUser: function (timeoutMs) { return pageAsync.waitForUser(timeoutMs); },
+            close: function () {
+                return pageAsync.close().then(function () { return true; });
+            }
+        };
+        return browser;
+    }
+    RoCat.browser = {
+        open: function (url, options) {
+            var browser = makeBrowser();
+            return pageAsync.show().then(function () {
+                if (url) return pageAsync.goto(url, options || {});
+                return null;
+            }).then(function () { return browser; });
+        },
+        show: function () { return pageAsync.show(); },
+        hide: function () { return pageAsync.hide(); },
+        waitForUser: function (timeoutMs) { return pageAsync.waitForUser(timeoutMs); }
     };
 })();
 """

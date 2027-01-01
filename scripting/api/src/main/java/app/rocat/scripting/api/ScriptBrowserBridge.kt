@@ -169,6 +169,36 @@ interface ScriptBrowserBridge {
     /** Clears every WebView cookie (also wiped from the OkHttp jar it shares). */
     fun clearCookies(): Boolean = false
 
+    // =====================================================================
+    // Visible WebView — the SAME WebView as the headless page, shown as an
+    // overlay so the user can solve a captcha / finish a manual login.
+    // Showing/hiding only reparents the view; the page is never reloaded,
+    // so cookies/session/DOM state carry over in both directions.
+    // =====================================================================
+
+    /**
+     * Shows the shared WebView as a visible overlay (creating it if needed).
+     *
+     * @return `true` when the WebView exists and the visible state was set.
+     */
+    fun show(): Boolean = false
+
+    /** Hides the visible overlay, returning the WebView to its headless host. */
+    fun hide(): Boolean = false
+
+    /** Whether the WebView overlay is currently shown. */
+    fun isVisible(): Boolean = false
+
+    /**
+     * Shows the overlay and blocks the calling (script) thread until the user
+     * presses "Selesai" (`"done"`) or "Batal" (`"cancelled"`) in the overlay,
+     * the script run is cancelled (`"cancelled"`), or [timeoutMs] elapses
+     * (`"timeout"`). A non-positive [timeoutMs] uses a host default. The
+     * overlay is hidden again before this returns, whatever the outcome;
+     * call [show] to bring it back. The main UI thread is never blocked.
+     */
+    fun waitForUser(timeoutMs: Long): String = "timeout"
+
     companion object {
         /** Default per-call timeout used by `open` / `waitForSelector`. */
         const val DEFAULT_TIMEOUT_MS: Long = 15_000L

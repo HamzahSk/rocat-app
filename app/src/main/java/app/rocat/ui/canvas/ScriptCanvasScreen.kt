@@ -64,7 +64,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.FrameLayout
+import app.rocat.scripting.VisibleBrowserState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.rocat.i18n.StringKey
 import app.rocat.i18n.stringResource
@@ -106,6 +110,7 @@ fun ScriptCanvasScreen(
         factory = remember(scriptId, context) { ScriptCanvasViewModel.Factory(scriptId, context) },
     )
     val state by canvasViewModel.state.collectAsState()
+    val browserState by canvasViewModel.browserState.collectAsState()
     val components = canvasViewModel.uiComponents
 
     LaunchedEffect(canvasViewModel.openSettingsRequest.value) {
@@ -122,6 +127,11 @@ fun ScriptCanvasScreen(
                     }
                 },
                 actions = {
+                    if (state.executing) {
+                        TextButton(onClick = canvasViewModel::cancelRun) {
+                            Text("Batal")
+                        }
+                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Filled.Settings, contentDescription = stringResource(StringKey.scriptSettings))
                     }
@@ -132,23 +142,24 @@ fun ScriptCanvasScreen(
             )
         },
     ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         when {
             !state.loaded -> Box(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator()
             }
 
             state.script == null -> Box(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(stringResource(StringKey.scriptNotFound), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
             else -> LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 if (components.isEmpty() && state.output.isEmpty() && !state.executing) {
@@ -192,9 +203,104 @@ fun ScriptCanvasScreen(
 
                 if (state.executing || state.output.isNotEmpty()) {
                     item(key = "output") {
-                        ConsoleOutput(log = state.output, executing = state.executing)
+                        ConsoleOutput(
+                            log = state.output,
+                            executing = state.executing,
+                            onCancelRun = canvasViewModel::cancelRun,
+                        )
                     }
                 }
+            }
+        }
+
+        // Visible browser overlay: the SAME WebView the headless page.*
+        // drives, reparented here (no reload) while the script shows it —
+        // e.g. for a captcha or manual login during waitForUser.
+        if (browserState.visible) {
+            VisibleBrowserOverlay(
+                browserState = browserState,
+                onAttach = canvasViewModel::attachBrowserOverlay,
+                onDetach = canvasViewModel::detachBrowserOverlay,
+                onDone = { canvasViewModel.completeUserWait(true) },
+                onCancelWait = { canvasViewModel.completeUserWait(false) },
+                onCancelRun = canvasViewModel::cancelRun,
+            )
+        }
+        }
+    }
+}
+
+/**
+ * Full-screen overlay hosting the shared script WebView. [AndroidView]
+ * only supplies an empty [FrameLayout] host; the manager reparents its
+ * existing WebView in ([onAttach], idempotent per recomposition) and back
+ * to the headless host on release ([onDetach]) without destroying it, so
+ * page state and cookies survive show/hide. Selesai/Batal resolve a parked
+ * `waitForUser` ("done"/"cancelled") and hide the overlay.
+ */
+@Composable
+private fun VisibleBrowserOverlay(
+    browserState: VisibleBrowserState,
+    onAttach: (FrameLayout) -> Boolean,
+    onDetach: () -> Unit,
+    onDone: () -> Unit,
+    onCancelWait: () -> Unit,
+    onCancelRun: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    browserState.title.ifBlank { "Browser" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (browserState.url.isNotBlank()) {
+                    Text(
+                        browserState.url,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (browserState.waitingForUser) {
+                    Text(
+                        "Selesaikan di halaman ini, lalu tekan Selesai.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            TextButton(onClick = onCancelRun) {
+                Text("Batalkan run")
+            }
+        }
+        HorizontalDivider()
+        AndroidView(
+            factory = { context -> FrameLayout(context) },
+            update = { host -> onAttach(host) },
+            onRelease = { onDetach() },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedButton(onClick = onCancelWait, modifier = Modifier.weight(1f)) {
+                Text("Batal")
+            }
+            Button(onClick = onDone, modifier = Modifier.weight(1f)) {
+                Text("Selesai")
             }
         }
     }
@@ -851,7 +957,7 @@ private fun LayoutComponent(
 
 /** Console showing the return value (or error) of the last script invocation. */
 @Composable
-private fun ConsoleOutput(log: String, executing: Boolean) {
+private fun ConsoleOutput(log: String, executing: Boolean, onCancelRun: () -> Unit = {}) {
     ElevatedCard(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
@@ -866,7 +972,14 @@ private fun ConsoleOutput(log: String, executing: Boolean) {
                 ) {
                     CircularProgressIndicator(modifier = Modifier.width(16.dp).height(16.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(StringKey.running), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        stringResource(StringKey.running),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(onClick = onCancelRun) {
+                        Text("Batal")
+                    }
                 }
             }
             if (log.isNotEmpty()) {
