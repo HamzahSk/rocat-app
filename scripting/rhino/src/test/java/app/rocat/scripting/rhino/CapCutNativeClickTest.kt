@@ -32,6 +32,7 @@ class CapCutNativeClickTest {
 
     private val scriptSource: String by lazy {
         val candidates = listOf(
+            "src/test/resources/capcut_test.js", // working dir = rocat-app/scripting/rhino (fixture ter-commit)
             "../../../capcut_test.js", // working dir = rocat-app/scripting/rhino
             "../../capcut_test.js",    // working dir = rocat-app/scripting
             "../capcut_test.js",       // working dir = rocat-app

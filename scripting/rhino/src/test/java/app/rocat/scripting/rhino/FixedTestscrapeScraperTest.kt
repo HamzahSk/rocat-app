@@ -35,6 +35,7 @@ class FixedTestscrapeScraperTest {
 
     private val scriptSource: String by lazy {
         val candidates = listOf(
+            "src/test/resources/fixed_testscrape.js", // fixture ter-commit (user.dir = scripting/rhino)
             "../../../fixed_testscrape.js", // working dir = rocat-app/scripting/rhino
             "../../fixed_testscrape.js",    // working dir = rocat-app/scripting
             "../fixed_testscrape.js",       // working dir = rocat-app

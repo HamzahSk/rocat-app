@@ -32,6 +32,7 @@ class AnichinScraperTest {
 
     private val scriptSource: String by lazy {
         val candidates = listOf(
+            "src/test/resources/scrape_anichin.js", // fixture ter-commit (user.dir = scripting/rhino)
             "../../../scrape_anichin.js", // working dir = rocat-app/scripting/rhino
             "../../scrape_anichin.js",    // working dir = rocat-app/scripting
             "../scrape_anichin.js",       // working dir = rocat-app

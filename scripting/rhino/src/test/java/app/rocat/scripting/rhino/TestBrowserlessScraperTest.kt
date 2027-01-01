@@ -27,6 +27,7 @@ class TestBrowserlessScraperTest {
 
     private val scriptSource: String by lazy {
         val candidates = listOf(
+            "src/test/resources/test_browserless.js", // working dir = rocat-app/scripting/rhino (fixture ter-commit)
             "../../../test_browserless.js", // working dir = rocat-app/scripting/rhino
             "../../test_browserless.js",    // working dir = rocat-app/scripting
             "../test_browserless.js",       // working dir = rocat-app
