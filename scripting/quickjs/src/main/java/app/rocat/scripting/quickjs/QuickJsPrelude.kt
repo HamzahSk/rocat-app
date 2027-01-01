@@ -675,7 +675,7 @@ internal const val QUICKJS_PRELUDE_JS: String = """
         var pageMethods = ["goto", "click", "fill", "type", "text", "content", "url", "title",
             "waitForSelector", "waitForLoad", "waitForTimeout", "evaluate", "screenshot",
             "scrollTo", "scrollBottom", "cookies", "setCookie", "clearCookies",
-            "goBack", "goForward", "reload", "stop", "close", "locator"];
+            "goBack", "goForward", "reload", "stop", "close"];
         globalThis.pageAsync = {};
         pageMethods.forEach(function (method) {
             globalThis.pageAsync[method] = queuedPage("page", method);
