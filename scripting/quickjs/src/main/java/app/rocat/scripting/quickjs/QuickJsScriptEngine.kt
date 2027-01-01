@@ -162,17 +162,20 @@ class QuickJsScriptEngine(
                     withTimeout(wallClockTimeoutMillis) {
                         // quickjs-kt has no primitive global define; set the
                         // prelude config through a tiny evaluation instead.
-                        quickJs.evaluate<Unit>(
+                        // evaluate<Any?>, not <Unit>: these snippets' last
+                        // expression is a String and quickjs-kt has no
+                        // String -> Unit type converter.
+                        quickJs.evaluate<Any?>(
                             "globalThis.__rocatConfigJson = " + JsonPrimitive(configJson) + ";",
                             "RoCatConfig.js",
                         )
-                        quickJs.evaluate<Unit>(QUICKJS_PRELUDE_JS, "RoCatPrelude.js")
-                        quickJs.evaluate<Unit>(RO_CAT_CORE_WRAPPER_JS, "RoCatCore.js")
+                        quickJs.evaluate<Any?>(QUICKJS_PRELUDE_JS, "RoCatPrelude.js")
+                        quickJs.evaluate<Any?>(RO_CAT_CORE_WRAPPER_JS, "RoCatCore.js")
                         if (environment.browser != null) {
-                            quickJs.evaluate<Unit>(RO_CAT_BROWSER_WRAPPER_JS, "RoCatBrowser.js")
+                            quickJs.evaluate<Any?>(RO_CAT_BROWSER_WRAPPER_JS, "RoCatBrowser.js")
                         }
                         if (environment.settings != null) {
-                            quickJs.evaluate<Unit>(RO_CAT_SETTINGS_WRAPPER_JS, "RoCatSettings.js")
+                            quickJs.evaluate<Any?>(RO_CAT_SETTINGS_WRAPPER_JS, "RoCatSettings.js")
                         }
                         host.touch()
                         val code = if (epilogue != null) script.source + epilogue else script.source
