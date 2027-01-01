@@ -121,7 +121,8 @@ function runStatic() {
         var res = fetch("https://example.com/", { method: "GET" });
         var html = res.text();
         var doc = RoCatDOM.parse(html);
-        var h1 = doc.textOf("h1");
+        // example.com's current page may carry the heading only in <title>.
+        var h1 = doc.textOf("h1") || doc.textOf("title");
 
         RoCatUI.addJsonLog({
             status: res.status,
