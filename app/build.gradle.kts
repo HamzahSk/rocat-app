@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
@@ -24,7 +23,7 @@ val hasReleaseSigning: Boolean = releaseStoreFile != null && releaseStoreFile.ex
 
 android {
     namespace = "app.rocat"
-    compileSdk = 35
+    compileSdk = 37
 
     signingConfigs {
         create("release") {
@@ -83,8 +82,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
     }
     buildFeatures {
         compose = true
@@ -108,6 +109,7 @@ dependencies {
     implementation(projects.data)
     implementation(projects.scripting.api)
     implementation(projects.scripting.rhino)
+    implementation(projects.scripting.quickjs)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

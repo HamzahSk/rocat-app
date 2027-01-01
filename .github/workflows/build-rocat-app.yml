@@ -29,6 +29,18 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # Unit tests: engine scripting (Rhino legacy + QuickJS modern + routing),
+      # domain, data. Gagal di sini = APK tidak dibangun.
+      - name: Run unit tests
+        run: >
+          ./gradlew
+          :scripting:api:testDebugUnitTest
+          :scripting:rhino:testDebugUnitTest
+          :scripting:quickjs:testDebugUnitTest
+          :domain:testDebugUnitTest
+          :data:testDebugUnitTest
+          --no-daemon
+
       # 1. Decode keystore dari Base64 secret ke file jks
       - name: Decode Keystore
         env:
