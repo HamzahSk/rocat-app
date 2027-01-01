@@ -29,6 +29,14 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # Bukti substitusi artefak -jvm untuk unit test QuickJS (native .so
+      # Android tidak bisa di-load JVM desktop).
+      - name: Show QuickJS test runtime dependencies
+        run: >
+          ./gradlew :scripting:quickjs:dependencies
+          --configuration debugUnitTestRuntimeClasspath --no-daemon
+          | grep -i quickjs || true
+
       # Unit tests: engine scripting (Rhino legacy + QuickJS modern + routing),
       # domain, data. Gagal di sini = APK tidak dibangun.
       - name: Run unit tests
@@ -40,6 +48,16 @@ jobs:
           :domain:testDebugUnitTest
           :data:testDebugUnitTest
           --no-daemon
+
+      - name: Upload unit test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore
 
       # 1. Decode keystore dari Base64 secret ke file jks
       - name: Decode Keystore
