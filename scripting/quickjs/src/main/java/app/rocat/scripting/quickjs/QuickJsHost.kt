@@ -87,8 +87,12 @@ internal class QuickJsHost(
         } catch (e: Throwable) {
             encodeError(e)
         } finally {
-            inFlightHostCalls.decrementAndGet()
+            // Touch BEFORE dropping the in-flight count: the watchdog
+            // fires on (inFlight == 0 && idle > budget), and a long sync
+            // host call (waitForUser, page open) must not leave a stale
+            // last-activity timestamp for it to trip on in between.
             touch()
+            inFlightHostCalls.decrementAndGet()
         }
     }
 
@@ -120,6 +124,12 @@ internal class QuickJsHost(
         } catch (e: Throwable) {
             encodeError(e)
         } finally {
+            // Same ordering as handleSync, and touch at all: without it a
+            // fetchAsync/delay longer than the CPU budget left
+            // last-activity at its start time, so the watchdog could
+            // interrupt a healthy polling script the moment its long
+            // wait completed and the in-flight count hit zero.
+            touch()
             inFlightHostCalls.decrementAndGet()
         }
     }

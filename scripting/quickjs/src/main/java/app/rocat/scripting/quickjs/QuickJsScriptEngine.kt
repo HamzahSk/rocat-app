@@ -22,7 +22,9 @@ import com.dokar.quickjs.moduleLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,11 +53,15 @@ import java.util.concurrent.atomic.AtomicReference
  * scripts additionally get `fetchAsync`, timers, console, Buffer, URL,
  * `require()` builtins and ES module imports of those builtins.
  *
- * Watchdog: [cpuTimeoutMillis] bounds continuous pure-JS execution (no host
- * call and nothing in flight — see [QuickJsHost]); waiting on fetch, timers
- * or the page does not count against it, so long polling tasks survive.
+ * Watchdog: [cpuTimeoutMillis] bounds time with no host activity and
+ * nothing in flight (see [QuickJsHost]) — a pure-JS busy loop *and* an
+ * `await` that never settles both end as a clear Failure instead of
+ * Running until the wall clock. Waiting on fetch, timers or the page is
+ * in flight and does not count against it, so long polling tasks survive.
  * [wallClockTimeoutMillis] bounds the whole task. Cancelling the calling
- * coroutine interrupts evaluation, including a busy loop.
+ * coroutine interrupts evaluation (including a busy loop) and cancels
+ * in-flight async host calls; that cancellation propagates as
+ * [CancellationException], never disguised as a JS error.
  */
 class QuickJsScriptEngine(
     private val client: OkHttpClient,
@@ -151,22 +157,19 @@ class QuickJsScriptEngine(
                 "QuickJS engine unavailable: ${e.message ?: e.javaClass.simpleName}",
             )
         }
+        val startedAtMillis = System.currentTimeMillis()
         try {
             if (memoryLimitBytes > 0) quickJs.memoryLimit = memoryLimitBytes
             val configJson = installBindings(quickJs, host, environment, script)
             coroutineScope {
-                val watchdog = launch(Dispatchers.Default) {
-                    while (isActive) {
-                        delay(WATCHDOG_POLL_MS)
-                        val idleMs = System.currentTimeMillis() - host.lastJsActivityMillis.get()
-                        if (host.inFlightHostCalls.get() == 0 && idleMs > cpuTimeoutMillis) {
-                            interruptedByWatchdog.set(true)
-                            quickJs.interruptEvaluation()
-                            break
-                        }
-                    }
-                }
-                try {
+                // Evaluation runs as a child the watchdog can cancel:
+                // interruptEvaluation() alone only takes effect while JS is
+                // executing, so a handler parked on an await that never
+                // settles (no host call in flight) would otherwise hang
+                // until the wall-clock limit. Cancelling the evaluation
+                // coroutine interrupts busy JS and cancels pending async
+                // host jobs (quickjs-kt contract).
+                val evaluation = async {
                     withTimeout(wallClockTimeoutMillis) {
                         // quickjs-kt has no primitive global define; set the
                         // prelude config through a tiny evaluation instead.
@@ -195,24 +198,52 @@ class QuickJsScriptEngine(
                         val value = host.result.get() ?: rawValueToString(raw)
                         ScriptResult.Success(value)
                     }
+                }
+                val watchdog = launch(Dispatchers.Default) {
+                    while (isActive) {
+                        delay(WATCHDOG_POLL_MS)
+                        val idleMs = System.currentTimeMillis() - host.lastJsActivityMillis.get()
+                        if (host.inFlightHostCalls.get() == 0 && idleMs > cpuTimeoutMillis) {
+                            interruptedByWatchdog.set(true)
+                            quickJs.interruptEvaluation()
+                            evaluation.cancel()
+                            break
+                        }
+                    }
+                }
+                try {
+                    evaluation.await()
                 } finally {
                     watchdog.cancel()
                 }
             }
         } catch (e: TimeoutCancellationException) {
+            // The wall-clock withTimeout fired (its own cancellation, not
+            // the caller's — that arrives as a plain CancellationException
+            // or an interrupt with an inactive parent, handled below).
             ScriptResult.Failure(
                 "Script task timed out after ${wallClockTimeoutMillis / 1000}s (wall-clock limit)",
             )
         } catch (e: QuickJsInterruptedException) {
-            if (interruptedByWatchdog.get()) {
-                ScriptResult.Failure(
-                    "Script execution timed out (CPU limit ${cpuTimeoutMillis}ms without yielding; " +
-                        "use await/fetchAsync/setTimeout for long work)",
+            when {
+                interruptedByWatchdog.get() -> watchdogFailure()
+                // Caller cancelled (Batal): propagate as cancellation, not
+                // as a script error the UI would show as a final failure.
+                !currentCoroutineContext().isActive -> throw CancellationException(
+                    "Script run cancelled",
                 )
-            } else {
-                ScriptResult.Failure("JS error: ${formatJsError(e)}")
+                // Nobody else interrupts evaluation; past the wall budget
+                // this is the withTimeout interrupt surfacing in JS form.
+                System.currentTimeMillis() - startedAtMillis >= wallClockTimeoutMillis ->
+                    ScriptResult.Failure(
+                        "Script task timed out after ${wallClockTimeoutMillis / 1000}s (wall-clock limit)",
+                    )
+                else -> ScriptResult.Failure("JS error: ${formatJsError(e)}")
             }
         } catch (e: QuickJsException) {
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Script run cancelled")
+            }
             val moduleError = failedModule.get()
             if (moduleError != null) {
                 ScriptResult.Failure(moduleError)
@@ -220,10 +251,20 @@ class QuickJsScriptEngine(
                 ScriptResult.Failure("JS error: ${formatJsError(e)}")
             }
         } catch (e: CancellationException) {
-            throw e
+            // Watchdog cancelled only the evaluation child; the caller is
+            // still active, so this is a timeout Failure. A real caller
+            // cancellation (inactive parent) propagates untouched.
+            if (interruptedByWatchdog.get() && currentCoroutineContext().isActive) {
+                watchdogFailure()
+            } else {
+                throw e
+            }
         } catch (e: StackOverflowError) {
             ScriptResult.Failure("Script caused a stack overflow (possible infinite recursion)")
         } catch (e: Throwable) {
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Script run cancelled")
+            }
             ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
         } finally {
             host.cancelAllDelays()
@@ -257,6 +298,12 @@ class QuickJsScriptEngine(
         }
         return configJson
     }
+
+    private fun watchdogFailure(): ScriptResult.Failure = ScriptResult.Failure(
+        "Script execution timed out (CPU limit ${cpuTimeoutMillis}ms without host " +
+            "activity; busy loop or an await that never settles — waiting must go " +
+            "through fetchAsync/setTimeout/page calls)",
+    )
 
     private fun formatJsError(e: QuickJsException): String {
         val location = when {
@@ -297,7 +344,7 @@ class QuickJsScriptEngine(
     }
 
     companion object {
-        /** Continuous pure-JS execution budget before the watchdog interrupts. */
+        /** No-host-activity budget (busy loop / unsettled await) before the watchdog stops the run. */
         const val DEFAULT_CPU_TIMEOUT_MS: Long = 30_000L
 
         /** Whole-task wall-clock budget (polling/OTP waits included). */

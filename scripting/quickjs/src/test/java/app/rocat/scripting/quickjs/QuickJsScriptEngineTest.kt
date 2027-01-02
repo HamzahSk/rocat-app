@@ -7,7 +7,12 @@ import app.rocat.scripting.api.ScriptSettingsBridge
 import app.rocat.scripting.api.ScriptUiBridge
 import app.rocat.scripting.api.model.DefaultScriptEnvironment
 import app.rocat.scripting.api.model.Script
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -373,6 +378,145 @@ class QuickJsScriptEngineTest {
             environment,
         )
         assertEquals("selesai", successValue(waiting))
+    }
+
+    @Test
+    fun `handler parked on an await that never settles ends as failure not running forever`() = runBlocking {
+        // Regression: interruptEvaluation() alone cannot stop JS that is
+        // not executing, so this used to hang until the 30-minute wall
+        // clock with the Canvas stuck on Running. The watchdog must cancel
+        // the evaluation and surface a final Failure.
+        val fastEngine = QuickJsScriptEngine(client, cpuTimeoutMillis = 500)
+        val result = withTimeout(10_000) {
+            fastEngine.invokeNamedFunction(
+                script(
+                    """
+                    async function buatAkun(inputs) {
+                        await new Promise(() => {});
+                        return "tidak pernah";
+                    }
+                    """.trimIndent(),
+                ),
+                environment,
+                "buatAkun",
+                mapOf("email" to "a@b.c"),
+            )
+        }
+        assertTrue("expected Failure, got $result", result is ScriptResult.Failure)
+        assertTrue((result as ScriptResult.Failure).error.contains("CPU limit"))
+    }
+
+    @Test
+    fun `handler async error is a failure with the message`() = runBlocking {
+        val result = engine.invokeNamedFunction(
+            script(
+                """
+                async function buatAkun(inputs) {
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    throw new Error("otp gagal");
+                }
+                """.trimIndent(),
+            ),
+            environment,
+            "buatAkun",
+            mapOf("email" to "a@b.c"),
+        )
+        assertTrue("expected Failure, got $result", result is ScriptResult.Failure)
+        assertTrue((result as ScriptResult.Failure).error.contains("otp gagal"))
+    }
+
+    @Test
+    fun `cancelling a polling handler stops it as cancellation`() = runBlocking {
+        var outcome: String? = null
+        val job = launch(Dispatchers.Default) {
+            try {
+                engine.invokeNamedFunction(
+                    script(
+                        """
+                        async function buatAkun(inputs) {
+                            while (true) {
+                                await new Promise((resolve) => setTimeout(resolve, 50));
+                            }
+                        }
+                        """.trimIndent(),
+                    ),
+                    environment,
+                    "buatAkun",
+                    mapOf("email" to "a@b.c"),
+                )
+                outcome = "returned"
+            } catch (e: CancellationException) {
+                outcome = "cancelled"
+                throw e
+            }
+        }
+        delay(400)
+        job.cancel()
+        withTimeout(5_000) { job.join() }
+        assertEquals("cancelled", outcome)
+    }
+
+    @Test
+    fun `cancelling a handler waiting on fetchAsync cancels the call`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("lambat")
+                .setHeadersDelay(10, TimeUnit.SECONDS),
+        )
+        val url = server.url("/otp").toString()
+        var outcome: String? = null
+        val job = launch(Dispatchers.Default) {
+            try {
+                engine.invokeNamedFunction(
+                    script(
+                        """
+                        async function buatAkun(inputs) {
+                            const res = await fetchAsync("$url");
+                            return res.status;
+                        }
+                        """.trimIndent(),
+                    ),
+                    environment,
+                    "buatAkun",
+                    mapOf("email" to "a@b.c"),
+                )
+                outcome = "returned"
+            } catch (e: CancellationException) {
+                outcome = "cancelled"
+                throw e
+            }
+        }
+        // The request is really in flight before Batal is pressed.
+        assertTrue(server.takeRequest(5, TimeUnit.SECONDS) != null)
+        job.cancel()
+        withTimeout(5_000) { job.join() }
+        assertEquals("cancelled", outcome)
+    }
+
+    @Test
+    fun `fetchAsync longer than cpu budget does not trip the watchdog`() = runBlocking {
+        // Legit polling waits are in flight and must survive; completing a
+        // wait longer than the CPU budget must not leave a stale activity
+        // timestamp that interrupts the script right after it resumes.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("jadi")
+                .setHeadersDelay(1_200, TimeUnit.MILLISECONDS),
+        )
+        val url = server.url("/otp").toString()
+        val fastEngine = QuickJsScriptEngine(client, cpuTimeoutMillis = 500)
+        val result = fastEngine.invokeNamedFunction(
+            script(
+                """
+                async function buatAkun(inputs) {
+                    const res = await fetchAsync("$url");
+                    return res.status + ":" + res.text();
+                }
+                """.trimIndent(),
+            ),
+            environment,
+            "buatAkun",
+            mapOf("email" to "a@b.c"),
+        )
+        assertEquals("200:jadi", successValue(result))
     }
 
     @Test

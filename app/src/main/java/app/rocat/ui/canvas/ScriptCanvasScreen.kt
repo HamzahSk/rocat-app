@@ -127,8 +127,16 @@ fun ScriptCanvasScreen(
                     }
                 },
                 actions = {
-                    if (state.executing) {
-                        TextButton(onClick = canvasViewModel::cancelRun) {
+                    // The single cancel affordance for a run (the Output card
+                    // and the browser overlay deliberately have none — the
+                    // top bar stays visible over both). While the job is
+                    // still unwinding it reads Membatalkan… and is disabled,
+                    // instead of pretending the run already stopped.
+                    when {
+                        state.cancelling -> TextButton(onClick = {}, enabled = false) {
+                            Text("Membatalkan…")
+                        }
+                        state.executing -> TextButton(onClick = canvasViewModel::cancelRun) {
                             Text("Batal")
                         }
                     }
@@ -206,7 +214,7 @@ fun ScriptCanvasScreen(
                         ConsoleOutput(
                             log = state.output,
                             executing = state.executing,
-                            onCancelRun = canvasViewModel::cancelRun,
+                            cancelling = state.cancelling,
                         )
                     }
                 }
@@ -223,7 +231,6 @@ fun ScriptCanvasScreen(
                 onDetach = canvasViewModel::detachBrowserOverlay,
                 onDone = { canvasViewModel.completeUserWait(true) },
                 onCancelWait = { canvasViewModel.completeUserWait(false) },
-                onCancelRun = canvasViewModel::cancelRun,
             )
         }
         }
@@ -245,7 +252,6 @@ private fun VisibleBrowserOverlay(
     onDetach: () -> Unit,
     onDone: () -> Unit,
     onCancelWait: () -> Unit,
-    onCancelRun: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -281,9 +287,9 @@ private fun VisibleBrowserOverlay(
                     )
                 }
             }
-            TextButton(onClick = onCancelRun) {
-                Text("Batalkan run")
-            }
+            // No "Batalkan run" here: the top bar's Batal (still visible
+            // above this overlay) is the one run-cancel affordance. The
+            // bottom button only cancels the waitForUser park.
         }
         HorizontalDivider()
         AndroidView(
@@ -297,7 +303,7 @@ private fun VisibleBrowserOverlay(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             OutlinedButton(onClick = onCancelWait, modifier = Modifier.weight(1f)) {
-                Text("Batal")
+                Text("Batalkan tunggu")
             }
             Button(onClick = onDone, modifier = Modifier.weight(1f)) {
                 Text("Selesai")
@@ -330,7 +336,10 @@ private fun RenderComponent(
 
         is ScriptUIComponent.Button -> ButtonComponent(
             label = component.label,
-            enabled = !executing || executingFunction == component.functionName,
+            // Disabled while any run is busy — including the running
+            // handler itself, whose tap used to look accepted (spinner +
+            // enabled) but was silently dropped by the one-run guard.
+            enabled = !executing,
             loading = executing && executingFunction == component.functionName,
             onClick = { onButton(component.functionName) },
         )
@@ -955,9 +964,12 @@ private fun LayoutComponent(
     }
 }
 
-/** Console showing the return value (or error) of the last script invocation. */
+/**
+ * Console showing the return value (or error) of the last script invocation.
+ * Status only — cancelling lives in the top bar, not duplicated here.
+ */
 @Composable
-private fun ConsoleOutput(log: String, executing: Boolean, onCancelRun: () -> Unit = {}) {
+private fun ConsoleOutput(log: String, executing: Boolean, cancelling: Boolean = false) {
     ElevatedCard(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
@@ -973,13 +985,10 @@ private fun ConsoleOutput(log: String, executing: Boolean, onCancelRun: () -> Un
                     CircularProgressIndicator(modifier = Modifier.width(16.dp).height(16.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        stringResource(StringKey.running),
+                        if (cancelling) "Membatalkan…" else stringResource(StringKey.running),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = onCancelRun) {
-                        Text("Batal")
-                    }
                 }
             }
             if (log.isNotEmpty()) {

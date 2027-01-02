@@ -31,12 +31,14 @@ import app.rocat.ui.components.parseComponents
 import app.rocat.ui.components.parseGrid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.flow.update
 
 /**
  * The engine behind the [ScriptCanvasScreen]: a per-script, mihon-like "extension tab".
@@ -77,10 +79,15 @@ class ScriptCanvasViewModel(
     data class State(
         val script: Script? = null,
         val loaded: Boolean = false,
-        val executing: Boolean = false,
-        val executingFunction: String? = null,
-        val output: String = "",
-    )
+        /** Run lifecycle (idle/running/cancelling + final output); see [CanvasRunState]. */
+        val run: CanvasRunState = CanvasRunState(),
+    ) {
+        /** True while a run is running *or still cancelling* — buttons stay disabled. */
+        val executing: Boolean get() = run.isBusy
+        val cancelling: Boolean get() = run.phase == CanvasRunPhase.CANCELLING
+        val executingFunction: String? get() = run.functionName
+        val output: String get() = run.output
+    }
 
     /** The ordered, script-driven list of components rendered by the canvas. */
     val uiComponents: SnapshotStateList<ScriptUIComponent> = mutableStateListOf()
@@ -114,34 +121,121 @@ class ScriptCanvasViewModel(
 
     /**
      * The currently running script execution (onLaunch render or a button /
-     * grid handler), if any. Guards against double runs and is what
-     * [cancelRun] cancels.
+     * grid handler), if any — the job [cancelRun] cancels. All run-state
+     * transitions happen on the main thread (UI taps, [viewModelScope]
+     * completions), so this and [nextRunId] need no synchronization; the
+     * script itself runs on the engine's dispatcher.
      */
     private var executionJob: Job? = null
 
-    val isRunning: Boolean get() = executionJob?.isActive == true
+    private var nextRunId: Long = 0L
+
+    val isRunning: Boolean get() = state.value.run.isBusy
 
     /**
-     * Cancels the running script: the coroutine is cancelled (QuickJS
-     * interrupts evaluation; Rhino is best-effort — it stops at the next
-     * bridge/instruction boundary), a parked `waitForUser` resolves as
-     * "cancelled" so the script thread unblocks, and the overlay hides.
-     * Progress logs already drawn stay on the canvas.
+     * Cancels the running script: the phase becomes CANCELLING (not idle —
+     * the job may still be unwinding), queued UI updates from the cancelled
+     * run are dropped, a parked `waitForUser` resolves as "cancelled" so
+     * the script thread unblocks and the overlay hides, and the coroutine
+     * is cancelled — QuickJS interrupts evaluation and cancels in-flight
+     * async host calls (fetchAsync's OkHttp call, timers); Rhino is
+     * best-effort and stops at its next bridge/instruction boundary. The
+     * state only returns to idle, with "Run dibatalkan." as the final
+     * output, when the job actually ends ([finishRun]); progress logs
+     * already drawn stay on the canvas. A second press while cancelling
+     * is a no-op.
      */
     fun cancelRun() {
-        val job = executionJob ?: return
-        if (!job.isActive) return
+        val cancelling = state.value.run.requestCancel() ?: return
+        mutableState.update { it.copy(run = cancelling) }
+        // Drop bridge updates the cancelled run already queued on the main
+        // thread, so no orphan log/component lands after the cancel. The
+        // next run reads the new session when it calls the bridge.
+        uiSession++
         headlessWebViewManager.cancelUserWait()
-        job.cancel()
-        mutableState.update {
-            it.copy(
-                executing = false,
-                executingFunction = null,
-                output = listOf(it.output, "Run dibatalkan.")
-                    .filter { line -> line.isNotBlank() }
-                    .joinToString("\n"),
-            )
+        executionJob?.cancel()
+    }
+
+    /**
+     * Single launch path for every run (onLaunch render, button handler,
+     * grid handler) so cancel/finish wiring cannot diverge per entry point.
+     * Returns false without launching when a handler run is rejected because
+     * another run is busy; [supersede] runs (rebuild) always replace.
+     *
+     * Whatever the engine returns or throws, the run is finished exactly
+     * once through [finishRun]: success, formatted failure, or cancelled —
+     * including an engine that converts the interrupt into a Failure result
+     * or a script that catches it and returns normally after Batal.
+     */
+    private fun launchRun(
+        functionName: String,
+        supersede: Boolean,
+        formatFailure: (String) -> String,
+        successMessage: (String) -> String,
+        block: suspend () -> ScriptResult,
+    ): Boolean {
+        val runId = ++nextRunId
+        val started = if (supersede) {
+            state.value.run.supersede(runId, functionName)
+        } else {
+            state.value.run.start(runId, functionName) ?: return false
         }
+        if (supersede) {
+            // The replaced job's late completion carries its old runId and
+            // is ignored by finishRun; unblock a parked waitForUser first
+            // so its script thread can actually unwind.
+            headlessWebViewManager.cancelUserWait()
+            executionJob?.cancel()
+        }
+        mutableState.update { it.copy(run = started) }
+        executionJob = viewModelScope.launch {
+            try {
+                val result = block()
+                if (!currentCoroutineContext().isActive) {
+                    finishRun(runId, CanvasRunOutcome.CANCELLED, "")
+                } else {
+                    when (result) {
+                        is ScriptResult.Success ->
+                            finishRun(runId, CanvasRunOutcome.SUCCEEDED, successMessage(result.value))
+                        is ScriptResult.Failure ->
+                            finishRun(runId, CanvasRunOutcome.FAILED, formatFailure(result.error))
+                    }
+                }
+            } catch (e: CancellationException) {
+                finishRun(runId, CanvasRunOutcome.CANCELLED, "")
+                throw e
+            } catch (e: Throwable) {
+                if (!currentCoroutineContext().isActive) {
+                    finishRun(runId, CanvasRunOutcome.CANCELLED, "")
+                } else {
+                    finishRun(
+                        runId,
+                        CanvasRunOutcome.FAILED,
+                        formatFailure(e.message ?: e.javaClass.simpleName),
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Lands a finished run in the state, unless it is stale (superseded).
+     * Only then is [executionJob] released, so a new run can start exactly
+     * when the previous one is truly over — never while it is cancelling.
+     */
+    private fun finishRun(runId: Long, outcome: CanvasRunOutcome, message: String) {
+        var applied = false
+        mutableState.update { current ->
+            val finished = current.run.finish(runId, outcome, message)
+            if (finished == null) {
+                current
+            } else {
+                applied = true
+                current.copy(run = finished)
+            }
+        }
+        if (applied) executionJob = null
     }
 
     /**
@@ -358,37 +452,25 @@ class ScriptCanvasViewModel(
      * script's `onLaunch()` function which repopulates the UI via `RoCatUI.*`.
      */
     private fun renderOnLaunch(script: Script) {
-        // A fresh render supersedes any run still in flight.
-        executionJob?.cancel()
-        headlessWebViewManager.cancelUserWait()
+        // A fresh render supersedes any run still in flight (launchRun
+        // cancels it); bump the session first so its queued bridge updates
+        // are dropped instead of landing on the fresh canvas.
         uiSession++
         val session = uiSession
         postUi(session) { uiComponents.clear() }
         historyState.clear()
         historyLoaded.clear()
-        mutableState.update {
-            it.copy(output = "", executing = true, executingFunction = ON_LAUNCH_FUNCTION)
-        }
-
-        executionJob = viewModelScope.launch {
-            val result = try {
-                executeWith(script).invoke(script, ON_LAUNCH_FUNCTION)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
-            }
-            if (session != uiSession) return@launch
-            if (coroutineContext[Job]?.isActive != true) return@launch
-            mutableState.update { it.copy(executing = false, executingFunction = null) }
-            if (result is ScriptResult.Failure) {
-                val error = result.error
-                if (error?.contains("no function") != true) {
-                    mutableState.update {
-                        it.copy(output = "onLaunch error: $error")
-                    }
-                }
-            }
+        launchRun(
+            functionName = ON_LAUNCH_FUNCTION,
+            supersede = true,
+            // A script without onLaunch is a blank canvas, not an error.
+            formatFailure = { error ->
+                if (error.contains("no function")) "" else "onLaunch error: $error"
+            },
+            // onLaunch draws the UI; its return value is not console output.
+            successMessage = { "" },
+        ) {
+            executeWith(script).invoke(script, ON_LAUNCH_FUNCTION)
         }
     }
 
@@ -560,33 +642,21 @@ class ScriptCanvasViewModel(
         inputs: Map<String, String>,
         args: List<String>,
     ) {
-        // One run at a time: a second tap while running is ignored instead
-        // of queueing a duplicate execution on the shared WebView.
-        if (executionJob?.isActive == true) return
+        // One run at a time: while a run is running or still cancelling the
+        // buttons are disabled, and launchRun rejects a second execution
+        // instead of queueing a duplicate on the shared WebView.
+        if (state.value.run.isBusy) return
         scrapeFolder()
-        mutableState.update { it.copy(executing = true, executingFunction = functionName, output = "") }
-        executionJob = viewModelScope.launch {
-            val result = try {
-                if (args.isNotEmpty()) {
-                    executeWith(script).invoke(script, functionName, args = args)
-                } else {
-                    executeWith(script).invoke(script, functionName, inputs = inputs)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
-            }
-
-            // A superseded/cancelled run must not overwrite newer state.
-            if (executionJob !== coroutineContext[Job]) return@launch
-            if (coroutineContext[Job]?.isActive != true) return@launch
-            val message = when (result) {
-                is ScriptResult.Success -> normalizeOutput(result.value)
-                is ScriptResult.Failure -> "Error: ${result.error}"
-            }
-            mutableState.update {
-                it.copy(executing = false, executingFunction = null, output = message)
+        launchRun(
+            functionName = functionName,
+            supersede = false,
+            formatFailure = { error -> "Error: $error" },
+            successMessage = { value -> value },
+        ) {
+            if (args.isNotEmpty()) {
+                executeWith(script).invoke(script, functionName, args = args)
+            } else {
+                executeWith(script).invoke(script, functionName, inputs = inputs)
             }
         }
     }
@@ -614,11 +684,6 @@ class ScriptCanvasViewModel(
 
     private companion object {
         const val ON_LAUNCH_FUNCTION = "onLaunch"
-
-        fun normalizeOutput(value: String): String = when {
-            value.isBlank() || value == "null" || value == "undefined" -> ""
-            else -> value
-        }
     }
 
     /**
