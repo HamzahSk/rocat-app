@@ -963,20 +963,139 @@ internal const val QUICKJS_PRELUDE_JS: String = """
         },
         process: globalThis.process
     };
-    globalThis.require = function (name) {
-        var key = String(name).replace(/^node:/, "");
-        if (Object.prototype.hasOwnProperty.call(builtins, key)) return builtins[key];
-        if (key.charAt(0) === "." || key.charAt(0) === "/") {
+    // ---------------- require: builtins + relative package files ----------------
+    // ZIP packages: require("./lib/x") / require("../x") resolves inside the
+    // package (exact, .js, .mjs, .json, /index.js), reads through the host
+    // "package.read" op, caches per run (same module = same exports object,
+    // circular requires see partial exports like Node), and gives each module
+    // its own module/exports/require/__dirname/__filename. JSON modules
+    // return the parsed object. Builtin shims keep priority for bare names.
+    // Path normalization mirrors PackagePaths in scripting/api.
+    var hasPackage = !!config.hasPackage;
+    var entryPath = typeof config.entryPath === "string" && config.entryPath
+        ? config.entryPath : "main.js";
+    function pkgDirname(p) {
+        var i = p.lastIndexOf("/");
+        return i < 0 ? "" : p.slice(0, i);
+    }
+    function pkgNormalize(path) {
+        var raw = String(path).replace(/\\/g, "/").trim();
+        if (!raw || raw.charAt(0) === "/") return null;
+        var segments = [];
+        var parts = raw.split("/");
+        for (var i = 0; i < parts.length; i++) {
+            var seg = parts[i];
+            if (seg === "" || seg === ".") continue;
+            if (seg === "..") {
+                if (segments.length === 0) return null;
+                segments.pop();
+            } else {
+                segments.push(seg);
+            }
+        }
+        return segments.length ? segments.join("/") : null;
+    }
+    var pkgContentCache = {};
+    function pkgRead(normalizedPath) {
+        if (Object.prototype.hasOwnProperty.call(pkgContentCache, normalizedPath)) {
+            return pkgContentCache[normalizedPath];
+        }
+        var result = call("package.read", { path: normalizedPath });
+        var content = result ? String(result.content) : null;
+        pkgContentCache[normalizedPath] = content;
+        return content;
+    }
+    function pkgResolve(fromDir, specifier) {
+        var joined = fromDir ? fromDir + "/" + specifier : specifier;
+        var resolved = pkgNormalize(joined);
+        if (resolved === null) {
             throw new Error(
-                "require('" + name + "'): relative file modules are not available yet; " +
-                "they arrive with ZIP script packages"
+                "require('" + specifier + "'): path escapes the script package"
             );
         }
+        var candidates = [
+            resolved,
+            resolved + ".js",
+            resolved + ".mjs",
+            resolved + ".json",
+            resolved + "/index.js"
+        ];
+        for (var i = 0; i < candidates.length; i++) {
+            if (pkgRead(candidates[i]) !== null) return candidates[i];
+        }
         throw new Error(
-            "require('" + name + "'): module is not available in RoCat. Built-in shims: " +
-            Object.keys(builtins).join(", ")
+            "require('" + specifier + "'): module not found in script package (tried " +
+            candidates.join(", ") + ")"
         );
-    };
+    }
+    var pkgModuleCache = {};
+    function pkgLoad(resolvedPath) {
+        if (Object.prototype.hasOwnProperty.call(pkgModuleCache, resolvedPath)) {
+            return pkgModuleCache[resolvedPath].exports;
+        }
+        var content = pkgRead(resolvedPath);
+        var module = { exports: {}, id: resolvedPath, filename: resolvedPath };
+        // Cache before evaluating so circular requires see partial exports.
+        pkgModuleCache[resolvedPath] = module;
+        try {
+            if (/\.json$/i.test(resolvedPath)) {
+                try {
+                    module.exports = JSON.parse(content);
+                } catch (e) {
+                    throw new Error(
+                        "require('" + resolvedPath + "'): invalid JSON in package file: " + e.message
+                    );
+                }
+            } else {
+                var dirname = pkgDirname(resolvedPath);
+                var wrapper = new Function(
+                    "module", "exports", "require", "__dirname", "__filename",
+                    content + "\n//# sourceURL=" + resolvedPath
+                );
+                wrapper.call(
+                    module.exports, module, module.exports,
+                    makeRequire(dirname), dirname || ".", resolvedPath
+                );
+            }
+        } catch (e) {
+            delete pkgModuleCache[resolvedPath];
+            throw e;
+        }
+        return module.exports;
+    }
+    function isRelativeSpecifier(name) {
+        return name === "." || name === ".." ||
+            name.indexOf("./") === 0 || name.indexOf("../") === 0;
+    }
+    function makeRequire(fromDir) {
+        return function (name) {
+            var key = String(name).replace(/^node:/, "");
+            if (Object.prototype.hasOwnProperty.call(builtins, key)) return builtins[key];
+            if (isRelativeSpecifier(key) || key.charAt(0) === "/") {
+                if (!hasPackage) {
+                    throw new Error(
+                        "require('" + name + "'): relative file modules need a ZIP " +
+                        "script package; this script was imported as a single file"
+                    );
+                }
+                if (key.charAt(0) === "/") {
+                    throw new Error(
+                        "require('" + name + "'): absolute paths are not allowed; " +
+                        "use a relative path inside the package"
+                    );
+                }
+                return pkgLoad(pkgResolve(fromDir, key));
+            }
+            throw new Error(
+                "require('" + name + "'): module is not available in RoCat. Built-in shims: " +
+                Object.keys(builtins).join(", ") +
+                "; package files use relative paths like require('./lib/util')"
+            );
+        };
+    }
+    globalThis.require = makeRequire(pkgDirname(entryPath));
+    globalThis.__filename = entryPath;
+    globalThis.__dirname = pkgDirname(entryPath) || ".";
     globalThis.module = { exports: {} };
     globalThis.exports = globalThis.module.exports;
 

@@ -13,6 +13,12 @@ enum class ScriptEngineKind { LEGACY, MODERN }
  * import/export, async/await, class, optional chaining, nullish coalescing,
  * spread, logical assignment) goes to the modern engine; everything else stays
  * on Rhino exactly as before, so existing scripts never change behaviour.
+ *
+ * ZIP packages ([Script.files] non-empty) are the one exception: they always
+ * run on QuickJS, because relative `require`/`import` of package files only
+ * exists there. A `// @engine rhino` line inside a package entry is therefore
+ * ignored (the manifest-level `"engine": "rhino"` is rejected at import time
+ * instead, where the author sees the error immediately).
  */
 object EngineDetection {
 
@@ -29,6 +35,10 @@ object EngineDetection {
         Regex("""\?\?"""),
         Regex("""(\|\|=|&&=|\?\?=)"""),
     )
+
+    /** Routing for a whole [Script]: packages always go to QuickJS. */
+    fun detect(script: Script): ScriptEngineKind =
+        if (script.files.isNotEmpty()) ScriptEngineKind.MODERN else detect(script.source)
 
     fun detect(source: String): ScriptEngineKind {
         engineTag.find(source)?.groupValues?.getOrNull(1)?.lowercase()?.let { tag ->
@@ -111,7 +121,7 @@ class RoutingScriptEngine(
     override val name: String = "RoCat dual-engine (${legacy.name} + ${modern.name})"
 
     private fun engineFor(script: Script): ScriptEngine =
-        if (EngineDetection.detect(script.source) == ScriptEngineKind.MODERN) modern else legacy
+        if (EngineDetection.detect(script) == ScriptEngineKind.MODERN) modern else legacy
 
     override suspend fun execute(
         script: Script,

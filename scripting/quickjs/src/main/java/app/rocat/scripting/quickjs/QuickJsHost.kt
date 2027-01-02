@@ -1,10 +1,12 @@
 package app.rocat.scripting.quickjs
 
+import app.rocat.scripting.api.DomainPolicy
 import app.rocat.scripting.api.FetchResult
 import app.rocat.scripting.api.JsoupBridge
 import app.rocat.scripting.api.JsoupElement
 import app.rocat.scripting.api.ScriptEnvironment
 import app.rocat.scripting.api.network.scriptFetch
+import app.rocat.scripting.api.scriptpackage.PackagePaths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,6 +52,10 @@ import javax.crypto.spec.SecretKeySpec
 internal class QuickJsHost(
     private val client: OkHttpClient,
     private val environment: ScriptEnvironment,
+    /** ZIP package text files (POSIX paths); empty for single-file scripts. */
+    private val packageFiles: Map<String, String> = emptyMap(),
+    /** Manifest `permissions.domains`; empty = unrestricted. */
+    private val allowedDomains: List<String> = emptyList(),
 ) {
     val result = AtomicReference<String?>(null)
     val lastJsActivityMillis = AtomicLong(System.currentTimeMillis())
@@ -148,6 +154,7 @@ internal class QuickJsHost(
                 val fetched = runBlocking { suspendFetch(payload) }
                 fetchValue(payload, fetched)
             }
+            op == "package.read" -> packageRead(payload)
             op.startsWith("ui.") -> ui(op.removePrefix("ui."), payload)
             op.startsWith("dom.") -> dom(op.removePrefix("dom."), payload)
             op.startsWith("page.") -> page(op.removePrefix("page."), payload)
@@ -174,14 +181,38 @@ internal class QuickJsHost(
         return JsonNull
     }
 
+    /**
+     * Reads one text file from the running ZIP package for the prelude's
+     * relative `require()`. Returns `{path, content}`, or `null` when the
+     * (normalized) path is not in the package so the prelude can try the next
+     * resolution candidate. Paths escaping the package are an error, never a
+     * silent miss.
+     */
+    private fun packageRead(payload: JsonObject): JsonElement {
+        val requested = payload.str("path")
+        val normalized = PackagePaths.normalize(requested)
+            ?: error(
+                "package.read(\"$requested\"): path escapes the script package " +
+                    "or is not package-relative",
+            )
+        val content = packageFiles[normalized] ?: return JsonNull
+        return buildJsonObject {
+            put("path", normalized)
+            put("content", content)
+        }
+    }
+
     private suspend fun suspendFetch(payload: JsonObject): FetchResult {
         val url = payload.str("url")
+        // Manifest domain permissions; scriptFetch re-checks and also guards
+        // every redirect hop. Denial throws and reaches JS as an Error.
+        DomainPolicy.checkUrl(allowedDomains, url, action = "fetch")
         val method = payload.str("method", "GET")
         val headers = payload.stringMap("headers")
         val body = payload["body"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull
         val mime = headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value
             ?: "application/json; charset=utf-8"
-        return client.scriptFetch(url, method, headers, body, mime)
+        return client.scriptFetch(url, method, headers, body, mime, allowedDomains)
     }
 
     private fun fetchValue(payload: JsonObject, fetched: FetchResult): JsonElement =
@@ -312,7 +343,13 @@ internal class QuickJsHost(
     private fun page(method: String, p: JsonObject): JsonElement {
         val browser = environment.browser ?: error("RoCatPage is not available in this execution")
         return when (method) {
-            "open" -> JsonPrimitive(browser.open(p.str("url"), p.long("timeoutMs", DEFAULT_PAGE_TIMEOUT)))
+            "open" -> {
+                // Covers RoCatPage.open and page.goto (the browser wrapper
+                // funnels goto through RoCatPage.open). Denial throws and
+                // reaches JS as an Error naming the host + manifest domains.
+                DomainPolicy.checkUrl(allowedDomains, p.str("url"), action = "page open/goto")
+                JsonPrimitive(browser.open(p.str("url"), p.long("timeoutMs", DEFAULT_PAGE_TIMEOUT)))
+            }
             "type" -> JsonPrimitive(browser.type(p.str("selector"), p.str("text")))
             "click" -> JsonPrimitive(browser.click(p.str("selector")))
             "waitForSelector" -> JsonPrimitive(

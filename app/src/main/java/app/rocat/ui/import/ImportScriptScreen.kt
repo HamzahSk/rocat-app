@@ -2,6 +2,8 @@ package app.rocat.ui.import
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,6 +59,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import app.rocat.di.AppViewModelFactory
 import app.rocat.i18n.StringKey
 import app.rocat.i18n.stringResource
+import app.rocat.scripting.api.scriptpackage.ScriptPackageParser
+import java.io.ByteArrayOutputStream
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,14 +81,22 @@ fun ImportScriptScreen(
     }
     val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val source = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            if (!source.isNullOrBlank()) {
-                viewModel.onSourceChange(source)
-                selectedTab = 1
-            } else {
-                Toast.makeText(context, "Unable to read script file", Toast.LENGTH_SHORT).show()
+            // Read raw bytes (capped): a .zip/.rocat package is binary and
+            // imports directly, a plain .js file fills the source editor.
+            val picked = runCatching { readPickedFile(context, uri) }.getOrNull()
+            when {
+                picked == null ->
+                    Toast.makeText(context, "Unable to read script file", Toast.LENGTH_SHORT).show()
+                picked.isPackage -> viewModel.importFromPackageBytes(picked.bytes) { onBack() }
+                else -> {
+                    val source = picked.bytes.toString(Charsets.UTF_8)
+                    if (source.isNotBlank()) {
+                        viewModel.onSourceChange(source)
+                        selectedTab = 1
+                    } else {
+                        Toast.makeText(context, "Unable to read script file", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
@@ -172,7 +184,7 @@ fun ImportScriptScreen(
                                 Icon(Icons.Filled.ContentPaste, contentDescription = null)
                                 Spacer(Modifier.width(8.dp)); Text(stringResource(StringKey.paste))
                             }
-                            OutlinedButton(onClick = { fileLauncher.launch(arrayOf("application/javascript", "text/javascript", "text/plain")) }, modifier = Modifier.weight(1f)) {
+                            OutlinedButton(onClick = { fileLauncher.launch(arrayOf("application/javascript", "text/javascript", "text/plain", "application/zip", "application/x-zip-compressed", "application/octet-stream")) }, modifier = Modifier.weight(1f)) {
                                 Icon(Icons.Filled.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(8.dp)); Text(stringResource(StringKey.chooseFile))
                             }
@@ -196,4 +208,40 @@ fun ImportScriptScreen(
             Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+private class PickedFile(val bytes: ByteArray, val isPackage: Boolean)
+
+/**
+ * Reads a picked document as capped raw bytes and decides whether it is a ZIP
+ * script package: `.zip`/`.rocat` display name, zip MIME type, or the zip
+ * magic bytes themselves.
+ */
+private fun readPickedFile(context: Context, uri: Uri): PickedFile? {
+    val resolver = context.contentResolver
+    val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+        .orEmpty()
+    val mimeType = resolver.getType(uri).orEmpty().lowercase()
+    val maxBytes = ScriptPackageParser.MAX_INPUT_BYTES
+    val bytes = resolver.openInputStream(uri)?.use { input ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (out.size() + read > maxBytes) {
+                throw IllegalArgumentException("File is larger than the $maxBytes-byte package limit")
+            }
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray()
+    } ?: return null
+    val lowerName = displayName.lowercase()
+    val isPackage = lowerName.endsWith(".zip") || lowerName.endsWith(".rocat") ||
+        mimeType == "application/zip" || mimeType == "application/x-zip-compressed" ||
+        ScriptPackageParser.isZip(bytes)
+    return PickedFile(bytes, isPackage)
 }

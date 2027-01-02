@@ -417,7 +417,15 @@ private fun ScriptListItem(
                             )
                         }
                         Spacer(Modifier.height(6.dp))
-                        StatusChip(enabled = script.enabled)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StatusChip(enabled = script.enabled)
+                            if (script.isPackage) {
+                                PackageChip(fileCount = script.files.size)
+                            }
+                        }
                     }
                 },
                 supportingContent = {
@@ -487,4 +495,18 @@ private fun StatusChip(enabled: Boolean) {
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
+}
+
+/** Marker chip for ZIP script packages in the script list. */
+@Composable
+private fun PackageChip(fileCount: Int) {
+    Text(
+        text = "Package • $fileCount files",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
 }
