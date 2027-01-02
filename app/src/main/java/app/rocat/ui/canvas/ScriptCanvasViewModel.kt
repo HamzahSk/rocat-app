@@ -27,9 +27,9 @@ import app.rocat.scripting.api.model.Script
 import app.rocat.storage.StorageManager
 import app.rocat.ui.components.ScriptUIComponent
 import app.rocat.ui.components.fieldValue
-import normalizeButtonIcon
-import normalizeButtonVariant
-import normalizeButtonWidth
+import app.rocat.ui.components.normalizeButtonIcon
+import app.rocat.ui.components.normalizeButtonVariant
+import app.rocat.ui.components.normalizeButtonWidth
 import app.rocat.ui.components.parseBadgeGroup
 import app.rocat.ui.components.parseComponents
 import app.rocat.ui.components.parseGrid
