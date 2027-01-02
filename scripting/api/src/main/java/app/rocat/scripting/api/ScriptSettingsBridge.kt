@@ -64,4 +64,13 @@ interface ScriptSettingsBridge {
     fun secureGet(key: String): String? = null
     fun secureRemove(key: String) = Unit
     fun secureClear() = Unit
+
+    /**
+     * Records a structured diagnostic event (JSON string) to the host error
+     * log (Android/data/.../files/logs). The host redacts before writing;
+     * scripts must still never include cookie/token/password/OTP values.
+     */
+    fun diagnostic(tag: String, json: String) {
+        app.rocat.core.common.log.AppLog.i(tag.ifBlank { "Script" }, json.take(4096))
+    }
 }

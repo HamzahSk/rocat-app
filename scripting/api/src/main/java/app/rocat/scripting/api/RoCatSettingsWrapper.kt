@@ -79,6 +79,12 @@ const val RO_CAT_SETTINGS_WRAPPER_JS: String = """
         var b = bridge();
         if (b) { try { b.clearHistory(String(key)); } catch (e) {} }
     };
+    RoCat.diagnostic = function (tag, event) {
+        var b = bridge();
+        if (b && b.diagnostic) {
+            try { b.diagnostic(String(tag || "Script"), JSON.stringify(event || {})); } catch (e) {}
+        }
+    };
     RoCat.openSettings = function () {
         var b = bridge();
         if (b) { try { b.openSettings(); } catch (e) {} }

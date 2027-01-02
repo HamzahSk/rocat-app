@@ -722,7 +722,8 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             secureGet: function (k) { return settingsCall("secureGet", { key: strArg(k) }); },
             secureRemove: function (k) { settingsCall("secureRemove", { key: strArg(k) }); },
             secureClear: function () { settingsCall("secureClear", {}); },
-            openSettings: function () { settingsCall("openSettings", {}); }
+            openSettings: function () { settingsCall("openSettings", {}); },
+            diagnostic: function (tag, json) { settingsCall("diagnostic", { tag: strArg(tag), json: strArg(json) }); }
         };
     }
 

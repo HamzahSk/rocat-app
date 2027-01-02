@@ -449,6 +449,7 @@ internal class QuickJsHost(
                 "secureRemove" -> bridge.secureRemove(p.str("key"))
                 "secureClear" -> bridge.secureClear()
                 "openSettings" -> bridge.openSettings()
+                "diagnostic" -> bridge.diagnostic(p.str("tag"), p.str("json"))
                 else -> error("Unknown settings method: $method")
             }
             JsonNull

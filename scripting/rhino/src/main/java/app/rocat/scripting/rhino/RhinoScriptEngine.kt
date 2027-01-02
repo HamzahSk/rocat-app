@@ -691,6 +691,7 @@ private class RoCatSettingsBridgeObject(
         put("secureRemove", this, Fn { args -> runSafe { bridge.secureRemove(argString(args, 0)) } })
         put("secureClear", this, Fn { runSafe { bridge.secureClear() } })
         put("openSettings", this, Fn { runSafe { bridge.openSettings() } })
+        put("diagnostic", this, Fn { args -> runSafe { bridge.diagnostic(argString(args, 0), argString(args, 1)) } })
     }
 
     override fun getClassName(): String = "RoCatSettingsBridge"

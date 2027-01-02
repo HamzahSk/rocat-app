@@ -31,7 +31,10 @@ function deps() {
     auth = authModule.createAuth({
       api: api,
       accounts: store,
-      onProgress: function (text) { log(text); }
+      onProgress: function (text) { log(text); },
+      onDiagnostic: function (event) {
+        if (typeof RoCat !== 'undefined' && RoCat.diagnostic) RoCat.diagnostic('TempMail', event);
+      }
     });
   }
   return { store: store, api: api, auth: auth };

@@ -1537,7 +1537,27 @@ non-rahasia tetap pakai `RoCat.storage` biasa.
 
 ---
 
-## 12. Contoh Resmi: Paket Manus AI
+## 12. Log Error & Diagnostik
+
+Error run script, kegagalan fetch/provider, dan crash dicatat ke file log
+di `Android/data/app.rocat/files/logs/rocat-error.log` (rotasi 512 KB,
+maks 2 berkas, tanpa izin storage). Nilai cookie/token/password/OTP
+diredaksi sebelum ditulis. Lihat/salin/hapus log dari **Settings →
+Tentang & Log Error** (di sana juga terlihat versi aplikasi dan path
+persisnya).
+
+Script bisa ikut mencatat diagnostik terstruktur:
+
+```javascript
+RoCat.diagnostic("TempMail", { host: "temp-mail.id", status: 200, outcome: "response" });
+```
+
+Jangan pernah memasukkan nilai cookie/token/password/OTP ke event —
+cukup nama cookie, host, status, dan sebab.
+
+---
+
+## 13. Contoh Resmi: Paket Manus AI
 
 `scripts/manus-ai.zip` adalah paket contoh lengkap (sumber di
 `scripts/manus-ai/`, panduan rinci di README paketnya):
