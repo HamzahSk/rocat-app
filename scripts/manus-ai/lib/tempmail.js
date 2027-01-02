@@ -29,8 +29,26 @@
  * langsung timeout.
  *
  * DI: semua fungsi menerima deps { fetchAsync, sleep, requestSleep,
- * requestTimeoutMs, createTimeoutMs, now, randomHex, onProgress }.
- * Modul murni CommonJS, bisa di-require Node untuk test.
+ * requestTimeoutMs, createTimeoutMs, now, randomHex, onProgress,
+ * onDiagnostic }. Modul murni CommonJS, bisa di-require Node untuk test.
+ *
+ * Header Livewire WAJIB bernilai: 'x-livewire: true'. Nilai kosong ('')
+ * dibuang transport lama RoCat (ScriptFetch menyaring value blank),
+ * sehingga server tidak mengenali request Livewire dan menjawab halaman
+ * HTML 200 penuh, bukan JSON components (bug HP 2027-01-02, terbukti
+ * live: tanpa header koneksi ditutup/HTML, '' dan 'true' sama-sama JSON
+ * dari Node). 'true' membuat paket ini jalan juga di APK lama.
+ * Respons Livewire 2xx non-JSON (HTML) diperlakukan sesi hilang:
+ * sekali retry dengan sesi segar total (cookie script dibersihkan,
+ * openHome ulang), lalu error jujur -> fallback provider berikut.
+ *
+ * Diagnostik opsional deps.onDiagnostic(event): satu event per request
+ * HTTP { type:'tempmail.http', provider, host, method, path, status,
+ * contentType, requestCookieNames, responseCookieNames, durationMs,
+ * outcome, errorCode?, bodySnippet? }. Hanya NAMA cookie (tidak pernah
+ * nilai); bodySnippet (maks 300 char, teredaksi token/csrf/cookie/email)
+ * hanya saat respons yang diharapkan JSON ternyata bukan JSON. Default
+ * no-op; callback yang melempar tidak pernah menggagalkan request.
  */
 
 function TempMailError(code, message, status) {
@@ -151,13 +169,48 @@ function sanitizeCause(value) {
   return text.length > 160 ? text.slice(0, 160) + '…' : text;
 }
 
-function createHttp(deps, base, hostLabel) {
+// Cuplikan body untuk diagnostik: maks 300 char, nilai token/csrf/cookie/
+// email dan string panjang mirip token selalu diredaksi. Urutan penting:
+// atribut bernama sensitif dulu, lalu email, lalu sisa token panjang.
+function redactDiagnosticSnippet(text) {
+  var out = String(text == null ? '' : text)
+    .replace(/([\w-]*(?:csrf|token|cookie|password|secret|session|snapshot)[\w-]*\s*=\s*)("[^"]*"|'[^']*'|[^\s&;]+)/gi, '$1[redacted]')
+    .replace(/([\w-]*(?:csrf|token|cookie|password|secret|session)[\w-]*["']?\s*:\s*)("[^"]*"|'[^']*')/gi, '$1[redacted]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
+    .replace(/[A-Za-z0-9_\-+/=.]{24,}/g, '[redacted]')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim();
+  return out.length > 300 ? out.slice(0, 300) + '…' : out;
+}
+function cookieNamesFromHeader(header) {
+  if (!header) return [];
+  return String(header).split(';').map(function (part) {
+    return part.split('=')[0].trim();
+  }).filter(function (name) { return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(name); });
+}
+function setCookieNames(headers) {
+  var raw = null;
+  if (headers && typeof headers.getSetCookie === 'function') {
+    try { raw = headers.getSetCookie(); } catch (e) { raw = null; }
+  }
+  if (!raw) raw = headerValue(headers, 'set-cookie');
+  return splitSetCookie(raw).map(function (line) {
+    return String(line).split(';')[0].split('=')[0].trim();
+  }).filter(function (name) { return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(name); });
+}
+
+function createHttp(deps, base, hostLabel, providerId) {
   deps = deps || {};
   var fetchImpl = deps.fetchAsync || deps.fetch || defaultFetchAsync();
   var host = base.replace(/^https?:\/\//, '');
   var requestTimeoutMs = clamp(deps.requestTimeoutMs, 15000, 1, 60000);
   var cookies = {};
   Object.assign(cookies, deps.cookies || {});
+  var nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
+  function emitDiagnostic(event) {
+    if (typeof deps.onDiagnostic !== 'function') return;
+    try { deps.onDiagnostic(event); } catch (e) { /* diagnostik tidak boleh menggagalkan request */ }
+  }
 
   function cookieHeader() {
     return Object.keys(cookies).map(function (k) { return k + '=' + cookies[k]; }).join('; ');
@@ -189,7 +242,6 @@ function createHttp(deps, base, hostLabel) {
   // atau null bila request ini di luar jalur pembuatan inbox.
   function budgetRemainingMs() {
     if (typeof deps._inboxDeadline !== 'number') return null;
-    var nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
     return deps._inboxDeadline - nowFn();
   }
   function networkError(status, cause) {
@@ -243,15 +295,44 @@ function createHttp(deps, base, hostLabel) {
     var cookie = cookieHeader();
     if (cookie) headers.cookie = cookie;
     Object.assign(headers, opts.headers || {});
-    var init = { method: opts.method || 'GET', headers: headers };
+    var method = opts.method || 'GET';
+    var startedAt = nowFn();
+    var diagnosticDone = false;
+    function diagnostic(outcome, status, resHeaders, errorCode, bodyText) {
+      if (diagnosticDone) return;
+      diagnosticDone = true;
+      var event = {
+        type: 'tempmail.http',
+        provider: providerId || null,
+        host: host,
+        method: method,
+        path: String(path).split(/[?#]/)[0],
+        status: typeof status === 'number' ? status : null,
+        contentType: sanitizeCause(headerValue(resHeaders, 'content-type')) || null,
+        requestCookieNames: cookieNamesFromHeader(headers.cookie),
+        responseCookieNames: setCookieNames(resHeaders),
+        durationMs: Math.max(0, nowFn() - startedAt),
+        outcome: outcome
+      };
+      if (errorCode) event.errorCode = errorCode;
+      if (bodyText != null) event.bodySnippet = redactDiagnosticSnippet(bodyText);
+      emitDiagnostic(event);
+    }
+    var init = { method: method, headers: headers };
     if (opts.body !== undefined) init.body = opts.body;
     var result;
     try { result = fetchImpl(base + path, init); }
-    catch (e) { return Promise.reject(networkError(0, e && (e.code || e.message))); }
+    catch (e) {
+      diagnostic('network-error', 0, null, 'TEMPMAIL_NETWORK');
+      return Promise.reject(networkError(0, e && (e.code || e.message)));
+    }
     var responsePromise = Promise.resolve(result).then(function (res) {
       var status = res && typeof res.status === 'number' ? res.status : 0;
       var hostError = res && res.error != null && String(res.error).trim() !== '' ? String(res.error) : null;
-      if (status === 0 || hostError) throw networkError(status, hostError || 'respons tanpa status HTTP');
+      if (status === 0 || hostError) {
+        diagnostic('network-error', status, res && res.headers, 'TEMPMAIL_NETWORK');
+        throw networkError(status, hostError || 'respons tanpa status HTTP');
+      }
       var bodyPromise;
       if (res && typeof res.text === 'function') {
         try { bodyPromise = Promise.resolve(res.text()); } catch (e) { bodyPromise = Promise.resolve(res.body || ''); }
@@ -259,16 +340,25 @@ function createHttp(deps, base, hostLabel) {
       return bodyPromise.then(function (bodyText) {
         bodyText = bodyText == null ? '' : String(bodyText);
         storeCookies(res && res.headers);
+        var parsedJson = null;
+        try { parsedJson = JSON.parse(bodyText); } catch (e) { /* bukan JSON */ }
         if (looksLikeChallenge(status, res && res.headers, bodyText)) {
+          diagnostic('challenge', status, res && res.headers, 'TEMPMAIL_CHALLENGE',
+            opts.expectJson && parsedJson === null ? bodyText : null);
           fail('TEMPMAIL_CHALLENGE', hostLabel + ' (' + host + ') dilindungi tantangan Cloudflare yang tidak dapat dilewati tanpa browser. Provider berikutnya akan dicoba bila ada.', status);
         }
-        if (status === 429) fail('TEMPMAIL_RATE_LIMITED', hostLabel + ' (' + host + ') membatasi permintaan (HTTP 429). Tunggu sebentar lalu coba lagi.', 429);
-        var json = null;
-        try { json = JSON.parse(bodyText); } catch (e) { /* bukan JSON */ }
-        return { status: status, text: bodyText, json: json, headers: (res && res.headers) || {} };
+        if (status === 429) {
+          diagnostic('rate-limited', status, res && res.headers, 'TEMPMAIL_RATE_LIMITED',
+            opts.expectJson && parsedJson === null ? bodyText : null);
+          fail('TEMPMAIL_RATE_LIMITED', hostLabel + ' (' + host + ') membatasi permintaan (HTTP 429). Tunggu sebentar lalu coba lagi.', 429);
+        }
+        diagnostic('response', status, res && res.headers, null,
+          opts.expectJson && parsedJson === null ? bodyText : null);
+        return { status: status, text: bodyText, json: parsedJson, headers: (res && res.headers) || {} };
       });
     }, function (e) {
       if (e && e.name === 'TempMailError') throw e;
+      diagnostic('network-error', 0, null, 'TEMPMAIL_NETWORK');
       throw networkError(0, e && (e.code || e.message));
     });
     // Balapan timeout: fetch yang menggantung (atau body yang tak kunjung
@@ -277,6 +367,7 @@ function createHttp(deps, base, hostLabel) {
     // proses; requestSleep DI (test) tidak bisa dibatalkan, cukup diabaikan.
     var timer = startTimeout(limitMs);
     var timeoutPromise = timer.promise.then(function () {
+      diagnostic('timeout', null, null, 'TEMPMAIL_REQUEST_TIMEOUT');
       throw timeoutError(limitMs, remaining !== null && remaining <= requestTimeoutMs);
     });
     return Promise.race([responsePromise, timeoutPromise]).then(function (value) {
@@ -292,6 +383,7 @@ function createHttp(deps, base, hostLabel) {
     request: request,
     cookies: cookies,
     setCookie: function (name, value) { cookies[name] = value; },
+    clearCookies: function () { Object.keys(cookies).forEach(function (k) { delete cookies[k]; }); },
     cookieState: function () { return Object.assign({}, cookies); }
   };
 }
@@ -381,7 +473,7 @@ function describeLivewireShape(r) {
 }
 
 function tempMailIdClient(deps) {
-  var http = createHttp(deps, TMID_BASE, 'TempMail.id');
+  var http = createHttp(deps, TMID_BASE, 'TempMail.id', 'temp-mail-id');
   function openHome() {
     // Cloudflare menantang GET halaman HTML; POST _method=GET (override
     // Laravel) sampai ke origin — pola yang sama dengan bot.
@@ -401,10 +493,20 @@ function tempMailIdClient(deps) {
       components: [{ snapshot: component.raw, updates: opts.updates || {}, calls: opts.calls || [] }]
     });
     return http.request('/livewire/update', {
-      method: 'POST', body: body,
-      headers: { 'content-type': 'application/json', 'x-livewire': '', 'x-csrf-token': csrf, 'x-requested-with': 'XMLHttpRequest' }
+      method: 'POST', body: body, expectJson: true,
+      // 'true', bukan '': header bernilai kosong dibuang transport lama
+      // RoCat dan server lalu menjawab HTML penuh (lihat catatan atas).
+      headers: { 'content-type': 'application/json', 'x-livewire': 'true', 'x-csrf-token': csrf, 'x-requested-with': 'XMLHttpRequest' }
     }).then(function (r) {
       if (r.status === 419) fail('TEMPMAIL_CSRF', 'Sesi Livewire TempMail.id (temp-mail.id) kedaluwarsa (CSRF 419).', 419);
+      // 2xx tapi bukan JSON (halaman HTML penuh): request tidak dikenali
+      // sebagai Livewire / sesi hilang. Bisa dipulihkan sekali dengan
+      // sesi segar total — pemanggil yang memutuskan retry.
+      if (r.status >= 200 && r.status < 300 && !r.json) {
+        fail('TEMPMAIL_HTML_RESPONSE',
+          'TempMail.id (temp-mail.id) mengembalikan data komponen yang tidak dikenali (HTTP ' +
+          r.status + ', ' + describeLivewireShape(r) + ').', r.status);
+      }
       var component = r.json && Array.isArray(r.json.components) ? r.json.components[0] : null;
       var raw = component && component.snapshot;
       var redirect = (component && component.effects && component.effects.redirect) ||
@@ -451,7 +553,12 @@ function tempMailIdClient(deps) {
     return livewireUpdate(page.csrf, component, opts).then(function (response) {
       return { page: page, response: response };
     }, function (e) {
-      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT')) throw e;
+      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT' &&
+          e.code !== 'TEMPMAIL_HTML_RESPONSE')) throw e;
+      // Sesi segar total: buang cookie script lama (jar persisten host
+      // masih bisa menyisipkan cookie basi, tapi set-cookie respons
+      // openHome baru menang per nama lewat header manual berikutnya).
+      http.clearCookies();
       return openHome().then(function (refreshed) {
         var rc = refreshed.snapshots[name];
         if (!rc) fail('TEMPMAIL_API_ERROR', 'Komponen inbox TempMail.id tidak ditemukan setelah memuat ulang halaman.');
@@ -535,7 +642,8 @@ function waitForCodeTempMailId(inbox, deps) {
       session.appSnapshot = response.raw;
       return response;
     }, function (e) {
-      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT') || !retry) throw e;
+      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT' &&
+          e.code !== 'TEMPMAIL_HTML_RESPONSE') || !retry) throw e;
       return client.openHome().then(function (page) {
         var app = page.snapshots['frontend.app'];
         var appEmail = componentEmail(app);
@@ -571,7 +679,7 @@ function waitForCodeTempMailId(inbox, deps) {
 var GEN_BASE = 'https://generator.email';
 
 function generatorClient(deps) {
-  var http = createHttp(deps, GEN_BASE, 'Generator.email');
+  var http = createHttp(deps, GEN_BASE, 'Generator.email', 'generator-email');
   function setInboxCookies(email, link) {
     var parts = email.split('@');
     http.setCookie('inbox_ctx', encodeURIComponent(parts[1] + '/' + parts[0] + '/' + (link || '')));
@@ -594,6 +702,7 @@ function generatorDomains(deps) {
   var client = generatorClient(deps || {});
   return client.pageToken().then(function (token) {
     return client.http.request('/api/domains.php', {
+      expectJson: true,
       headers: { 'x-api-token': token, 'x-requested-with': 'XMLHttpRequest' },
       accept: 'application/json'
     }).then(function (r) {
@@ -759,6 +868,7 @@ module.exports = {
   createInboxForProvider: createInboxForProvider,
   createInboxWithFallback: createInboxWithFallback,
   waitForCode: waitForCode,
+  _redactDiagnosticSnippet: redactDiagnosticSnippet,
   _parseTempMailIdPage: parseTempMailIdPage,
   _parseGeneratorInbox: parseGeneratorInbox
 };

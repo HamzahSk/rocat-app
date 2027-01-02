@@ -307,3 +307,123 @@ test('generator pageToken/domains error menyebut host + status', async () => {
     e => /generator\.email\) menjawab HTTP 500 saat mengambil daftar domain/.test(e.message) && e.status === 500
   );
 });
+
+/* --- regresi akar bug HP 2027-01-02: x-livewire kosong dibuang transport
+ * lama -> Livewire menjawab HTML 200 penuh, bukan JSON components --- */
+
+const HTML_SECRETS = '<html><head><meta name="csrf-token" content="csrf-rahasia-1234567890abcdef">' +
+  '</head><body>halo user.rahasia@example.com ' +
+  '<div wire:snapshot="{&quot;token&quot;:&quot;snapshot-rahasia-0987654321&quot;}"></div>' +
+  'session=cookie-rahasia-abcdef1234567890</body></html>';
+
+function fakeTempMailIdHtml({ htmlTimes = Infinity } = {}) {
+  const base = fakeTempMailId({});
+  let htmls = 0;
+  const updates = [];
+  const fetchAsync = async (url, init) => {
+    if (url.endsWith('/livewire/update')) updates.push({ url, init });
+    if (url.endsWith('/livewire/update')) {
+      const call = JSON.parse(init.body).components[0].calls[0];
+      if (call && call.method === 'create' && htmls < htmlTimes) {
+        htmls++;
+        return resp(200, HTML_SECRETS, { 'content-type': 'text/html; charset=UTF-8' });
+      }
+    }
+    return base.fetchAsync(url, init);
+  };
+  return { fetchAsync, calls: base.calls, updates };
+}
+
+test('livewire HTML 200 sekali: retry sesi segar total lalu inbox TempMail.id jadi', async () => {
+  const tmid = fakeTempMailIdHtml({ htmlTimes: 1 });
+  const inbox = await tempmail.createTempMailIdInbox({
+    fetchAsync: tmid.fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123'
+  });
+  assert.equal(inbox.provider, 'temp-mail-id');
+  const homes = tmid.calls.filter(c => c.url === 'https://temp-mail.id/');
+  assert.equal(homes.length, 3); // awal + retry segar + verifikasi mailbox
+  // Sesi segar total: openHome retry tidak membawa cookie script lama.
+  assert.equal(homes[1].init.headers.cookie, undefined);
+  // Header Livewire selalu bernilai agar transport lama tidak membuangnya.
+  const updates = tmid.updates;
+  assert.ok(updates.length >= 2);
+  updates.forEach(c => assert.equal(c.init.headers['x-livewire'], 'true'));
+});
+
+test('urutan screenshot: HTML 200 terus -> fallback generator-email sukses', async () => {
+  const tmid = fakeTempMailIdHtml();
+  const gen = fakeGenerator();
+  const progress = [];
+  const fetchAsync = async (url, init) =>
+    url.startsWith('https://temp-mail.id') ? tmid.fetchAsync(url, init) : gen.fetchAsync(url, init);
+  const inbox = await tempmail.createInboxWithFallback({
+    fetchAsync, sleep: noSleep, randomHex: () => 'aabbccddeeff0011',
+    onProgress: t => progress.push(t)
+  });
+  assert.equal(inbox.provider, 'generator-email');
+  assert.equal(inbox.providerIndex, 1);
+  // Satu retry segar saja sebelum menyerah ke provider berikut.
+  assert.equal(tmid.calls.filter(c => c.url === 'https://temp-mail.id/').length, 2);
+  assert.ok(progress.some(t => /body bukan JSON \(HTML\)/.test(t) && /mencoba generator-email/.test(t)));
+});
+
+test('urutan screenshot + generator menggantung: error akhir dalam budget', async () => {
+  const tmid = fakeTempMailIdHtml();
+  const fetchAsync = (url, init) =>
+    url.startsWith('https://temp-mail.id') ? tmid.fetchAsync(url, init) : new Promise(() => {});
+  const started = Date.now();
+  await assert.rejects(
+    tempmail.createInboxWithFallback({
+      fetchAsync, sleep: noSleep, randomHex: () => 'aabbccddeeff0011',
+      requestTimeoutMs: 80, createTimeoutMs: 5000
+    }),
+    e => e.code === 'TEMPMAIL_REQUEST_TIMEOUT' &&
+      /Generator\.email \(generator\.email\) tidak menjawab/.test(e.message)
+  );
+  assert.ok(Date.now() - started < 2000);
+});
+
+test('onDiagnostic: bentuk event, nama cookie saja, snippet teredaksi', async () => {
+  const tmid = fakeTempMailIdHtml({ htmlTimes: 1 });
+  const events = [];
+  const inbox = await tempmail.createTempMailIdInbox({
+    fetchAsync: tmid.fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123',
+    onDiagnostic: e => events.push(e)
+  });
+  assert.equal(inbox.provider, 'temp-mail-id');
+  assert.ok(events.length >= 4);
+  events.forEach(e => {
+    assert.equal(e.type, 'tempmail.http');
+    assert.equal(e.provider, 'temp-mail-id');
+    assert.equal(e.host, 'temp-mail.id');
+    assert.ok(['/', '/livewire/update'].includes(e.path));
+    assert.equal(typeof e.durationMs, 'number');
+    assert.ok(Array.isArray(e.requestCookieNames));
+    assert.ok(Array.isArray(e.responseCookieNames));
+  });
+  const htmlEvent = events.find(e => e.path === '/livewire/update' && e.bodySnippet);
+  assert.ok(htmlEvent, 'respons HTML saat expectJson harus membawa snippet');
+  assert.equal(htmlEvent.status, 200);
+  assert.match(htmlEvent.contentType, /text\/html/);
+  assert.ok(htmlEvent.bodySnippet.length <= 301);
+  const serialized = JSON.stringify(events);
+  ['csrf-rahasia', 'snapshot-rahasia', 'cookie-rahasia', 'user.rahasia@example.com', 'sess1']
+    .forEach(secret => assert.ok(!serialized.includes(secret), 'diagnostik bocor: ' + secret));
+  // Nama cookie boleh, nilainya tidak.
+  assert.ok(events.some(e => e.responseCookieNames.includes('tmail_session')));
+  assert.ok(events.some(e => e.requestCookieNames.includes('XSRF-TOKEN')));
+});
+
+test('onDiagnostic melempar tidak menggagalkan; redaksi snippet langsung', async () => {
+  const tmid = fakeTempMailId({});
+  const inbox = await tempmail.createTempMailIdInbox({
+    fetchAsync: tmid.fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123',
+    onDiagnostic: () => { throw new Error('sink rusak'); }
+  });
+  assert.equal(inbox.provider, 'temp-mail-id');
+  const snippet = tempmail._redactDiagnosticSnippet(
+    'api-token="tok-rahasia-123" email a@b.co.id ' + 'x'.repeat(400));
+  assert.ok(!snippet.includes('tok-rahasia'));
+  assert.ok(!snippet.includes('a@b.co.id'));
+  assert.ok(snippet.length <= 301);
+});
