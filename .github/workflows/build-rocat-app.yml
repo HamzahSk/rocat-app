@@ -47,7 +47,17 @@ jobs:
           :scripting:quickjs:testDebugUnitTest
           :domain:testDebugUnitTest
           :data:testDebugUnitTest
+          :app:testDebugUnitTest
           --no-daemon
+
+      # Paket contoh Manus: tes logika Node + zip ter-commit harus sama
+      # persis dengan hasil rebuild dari folder sumber.
+      - name: Test Manus package + verify zip
+        run: |
+          node --test "scripts/manus-ai/test/*.test.js"
+          sha256sum scripts/manus-ai.zip > /tmp/manus-zip.sha
+          node scripts/build-manus-zip.mjs
+          sha256sum -c /tmp/manus-zip.sha
 
       - name: Upload unit test reports
         if: failure()
@@ -88,4 +98,6 @@ jobs:
         with:
           name: rocat-app-arm64-release
           # Path diubah karena project sudah berada di root repository
-          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          path: |
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk
+            scripts/manus-ai.zip

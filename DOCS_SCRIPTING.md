@@ -72,9 +72,8 @@ Token modern di dalam string/komentar tidak memicu pindah engine.
   ini hanya **builtin shim** (`crypto`, `buffer`, `url`, `util`, `http`,
   `https`, `events`, `path`, `querystring`, `assert`, `timers`, `process`,
   dengan atau tanpa awalan `node:`), contoh
-  `import { createHash } from "crypto";`. Impor file relatif
-  (`import x from "./lib/x.js"`) **belum** tersedia — menyusul bersama paket
-  script ZIP; saat ini error-nya jelas, bukan crash. Hasil skrip modul
+  `import { createHash } from "crypto";`. Di dalam paket ZIP, impor file
+  relatif (`import x from "./lib/x.js"`) juga tersedia (Bab 9). Hasil skrip modul
   dikirim lewat `returns(nilai)` atau return `main`.
 - Global modern: `console.log/info/warn/error` (ke log Canvas),
   `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/`setImmediate`,
@@ -87,8 +86,8 @@ Token modern di dalam string/komentar tidak memicu pindah engine.
   (`request`/`get` gaya callback di atas OkHttp), `buffer`, `url`, `util`
   (`format`/`promisify`/`inspect`), `events`, `path`, `querystring`,
   `assert`, `timers`. Ini **shim, bukan Node.js penuh**: tidak ada `fs`,
-  `net`, `child_process`, atau paket npm. `require('./file')` memberi error
-  jelas sampai paket ZIP tiba.
+  `net`, `child_process`, atau paket npm. Di dalam paket ZIP,
+  `require('./lib/x')` membaca file paket (Bab 9.3).
 - Semua API RoCat yang sama seperti Rhino: `RoCatUI.*`, `RoCat.render`,
   `RoCatDOM`, `RoCatPage`, `RoCatBrowser`/`page`, `RoCat.settings`,
   `RoCat.storage`, `RoCat.saveHistory`/`clearHistory`/`openSettings`.
@@ -1357,3 +1356,177 @@ Layout deklaratif mendukung `margin`, `spacing`, dan `align` pada `type: "layout
 Storage persisten per skrip tersedia melalui `RoCat.storage.set(key,value)`, `get(key)`, `remove(key)`, dan `clear()`. Data tidak bercampur antar skrip dan cocok untuk bookmark serta progress chapter.
 
 Template referensi lengkap tersedia di `templates/komik-reader-template.js`. Template ini menggunakan ES5/Rhino 1.7.15 dan mempertahankan pola callback sinkron untuk kompatibilitas skrip lama.
+
+---
+
+## 9. Paket Script ZIP (`.zip` / `.rocat`)
+
+Script multi-file dibungkus sebagai paket ZIP dengan `manifest.json` di root
+(satu folder pembungkus ditoleransi). Paket selalu berjalan di **QuickJS**.
+Contoh resmi: `scripts/manus-ai/` di repo, hasil build-nya
+`scripts/manus-ai.zip` (rebuild: `node scripts/build-manus-zip.mjs`).
+
+```
+manus-ai.zip
+├─ manifest.json
+├─ main.js            (entry, handler UI global)
+├─ lib/*.js           (modul CommonJS/ESM)
+└─ assets/icon.svg
+```
+
+### 9.1 `manifest.json`
+
+```json
+{
+  "id": "manus-ai",
+  "name": "Manus AI",
+  "version": "1.0.0",
+  "description": "...",
+  "author": "...",
+  "icon": "assets/icon.svg",
+  "entry": "main.js",
+  "engine": "quickjs",
+  "permissions": {
+    "domains": ["manus.im", "api.manus.im"],
+    "browser": true,
+    "storage": true
+  }
+}
+```
+
+- `id` wajib, pola `[a-z0-9][a-z0-9._-]*`; `name` dan `version` wajib.
+- `entry` opsional (default `main.js`), wajib file `.js` yang ada di paket.
+- `icon` boleh file gambar terbundel (jadi data URI) atau URL http(s).
+- `engine: "rhino"` ditolak saat impor — paket hanya QuickJS.
+- Validasi impor: anti zip-slip/path absolut, total ≤10 MB, ≤200 file,
+  ≤2 MB/file, ekstensi yang diizinkan
+  `js/mjs/json/txt/md/html/css/svg/png/jpg/jpeg/webp/gif` (file
+  executable/native ditolak). File teks wajib UTF-8 valid.
+
+### 9.2 Impor, update, hapus
+
+Impor dari pemilih file (`.zip`/`.rocat`) atau URL yang berakhiran
+`.zip`/`.rocat` (atau content-type zip). Daftar script menandai paket
+dengan chip `Package • N files`. Impor ulang `id` yang sama = update:
+file diganti total, status enabled serta settings/storage/secure storage
+per script **dipertahankan**. Hapus paket mengikuti perilaku hapus script
+yang ada (record + settings/history ikut terhapus dari daftar script).
+
+### 9.3 Modul relatif
+
+Di dalam paket, `require` dan `import` relatif membaca file paket saja —
+tidak bisa keluar paket:
+
+```javascript
+const api = require("./lib/manus-api.js");   // .js/.json/index.js otomatis
+const cfg = require("./config.json");        // JSON → objek
+import helper from "./lib/helper.js";        // ESM relatif juga bisa
+import data from "./data.json" with { type: "json" };
+```
+
+Cache modul per run (exports yang sama), `module.exports`/`exports`,
+`__dirname`/`__filename` tersedia. Builtin shim (`crypto`, `https`, dll)
+tetap jalan. Handler `onLaunch`/tombol dari entry terpanggil seperti
+script tunggal, termasuk gaya `module.exports = { onLaunch }`.
+
+### 9.4 Izin domain
+
+`permissions.domains` ditegakkan untuk `fetch`/`fetchAsync` (termasuk
+shim `http`/`https`, termasuk setiap hop redirect) dan navigasi
+`page.goto`/`RoCat.browser.open`. Entri `manus.im` mengizinkan host itu
+dan subdomainnya; `*.cdn.example.com` hanya subdomain. Host di luar
+daftar ditolak dengan error yang menyebut host + izin manifest. Script
+tunggal tanpa manifest tidak berubah perilakunya. Izin `browser`/`storage`
+saat ini deklaratif (belum ditegakkan).
+
+---
+
+## 10. Browser Terlihat — `RoCat.browser` (captcha/login manual)
+
+`page.*` tetap headless. Untuk langkah yang butuh manusia (captcha,
+login, verifikasi HP), tampilkan WebView **yang sama** (cookie/session
+konsisten dengan `page.*` dan `fetch`):
+
+```javascript
+async function login() {
+    const browser = await RoCat.browser.open("https://manus.im/login");
+    await browser.fill('input[type="email"]', email);
+    await browser.fill('input[type="password"]', password);
+    await browser.click('button[type="submit"]');
+    // Captcha muncul? User menyelesaikannya di overlay, lalu tekan Selesai.
+    const hasil = await browser.waitForUser(5 * 60 * 1000); // "done"|"cancelled"|"timeout"
+    const cookies = await browser.cookies(); // [{name,value,domain,path,url}]
+    await browser.hide();
+}
+```
+
+- Metode browser (semua async): `goto`, `fill`, `type`, `click`,
+  `evaluate(jsString)`, `cookies`, `waitForSelector(sel, ms)`,
+  `waitForUrl(pattern, ms)` (substring atau pola RegExp), `url`,
+  `screenshot`, `show`, `hide`, `waitForUser(ms)`, `close`.
+  `fill`/`click`/`waitFor*` resolve `boolean` (timeout = `false`).
+- `page.show()`/`page.hide()`/`page.waitForUser(ms)` versi sinkron, dan
+  `pageAsync.*` versi Promise-nya.
+- Overlay Canvas menampilkan judul+URL dan tombol **Selesai**/**Batal**
+  yang menyelesaikan `waitForUser`. `waitForUser` otomatis menampilkan
+  overlay dan menyembunyikannya lagi sebelum return.
+- Tombol **Batal** di Canvas membatalkan run yang sedang berjalan
+  (termasuk penantian `waitForUser`); log progress tetap terlihat.
+- Batas jujur: cookie jar WebView/OkHttp **bersama app-wide**, bukan
+  per-script. Login manual di overlay langsung dipakai `fetch()`, dan
+  script lain bisa melihat cookie URL halaman aktif lewat `cookies()`.
+  Kredensial yang disimpan script terenkripsi per script (Bab 11), dan
+  paket dibatasi izin domainnya (Bab 9.4), tapi tidak ada partisi cookie
+  per script.
+
+---
+
+## 11. Storage Terenkripsi — `RoCat.secureStorage`
+
+Untuk session cookie, password, dan rahasia lain:
+
+```javascript
+RoCat.secureStorage.set("manus:account:1", JSON.stringify({ cookie }));
+const raw = RoCat.secureStorage.get("manus:account:1"); // string | null
+RoCat.secureStorage.remove("manus:account:1");
+RoCat.secureStorage.clear();
+```
+
+Nilai dienkripsi AES-256-GCM dengan kunci Android Keystore, IV acak per
+nilai, dan AAD terikat `scriptId + key` (nilai tidak bisa dipindah antar
+script/key). Di disk hanya tersimpan `v1:<base64 IV>:<base64 ciphertext>`;
+plaintext tidak pernah ke disk/log. Nilai rusak/tertamper mengembalikan
+`null`, bukan crash. Secure storage bertahan saat settings di-reset dan
+hanya hilang saat script dihapus atau `clear()` dipanggil. Untuk data
+non-rahasia tetap pakai `RoCat.storage` biasa.
+
+---
+
+## 12. Contoh Resmi: Paket Manus AI
+
+`scripts/manus-ai.zip` adalah paket contoh lengkap (sumber di
+`scripts/manus-ai/`, panduan rinci di README paketnya):
+
+1. Impor `manus-ai.zip` lewat layar tambah script (file), lalu buka
+   script-nya di Canvas.
+2. **Buat Akun**: inbox tempmail (TempMail.id → generator.email),
+   password kuat acak, signup Manus di browser terlihat dengan autofill;
+   captcha kamu selesaikan manual, OTP tempmail dipolling dan diisi
+   otomatis. Bila verifikasi nomor HP muncul, script berhenti dan
+   menyerahkan WebView ke kamu — tidak ada bypass captcha/HP.
+3. **Login**: email+password, tempel cookie/`session_id`, atau manual
+   di WebView. **Dashboard** menampilkan kredit, model, dan task
+   terakhir dari API `api.manus.im`.
+4. **Buat Task**: prompt diisi lewat otomasi UI Manus, hasil dipantau
+   lewat API sampai selesai, file hasil bisa diunduh.
+5. **Ganti Akun** multi-akun (rahasia hanya di `secureStorage`),
+   cooldown buat akun 1x/jam yang hanya dicatat setelah akun benar-benar
+   tercipta, dan **Ekspor Session** berkode pairing ber-passphrase
+   (format `rocat.manus.session` v1) untuk diimpor roccky_bot nanti —
+   password tidak ikut diekspor.
+
+Batas jujur: selector halaman signup/login/task Manus bisa berubah
+(script memakai multi-kandidat + error spesifik + screenshot saat
+gagal), domain tempmail bisa ditolak Manus (fallback provider sekali),
+dan inbox generator.email bersifat publik — jangan pakai akun hasil
+buatannya untuk hal penting.
