@@ -102,6 +102,10 @@ class RoCatPageBridgeTest {
             visible = false
             return "done"
         }
+        override fun lastUserWaitOutcome(): String {
+            calls += "lastUserWaitOutcome"
+            return "{\"seq\":1,\"outcome\":\"done\",\"atMs\":1730000000000}"
+        }
     }
 
     private class FakeSettings : ScriptSettingsBridge {
@@ -309,18 +313,24 @@ class RoCatPageBridgeTest {
                 var shown = page.show();
                 var visible = RoCatPage.isVisible();
                 var waited = page.waitForUser(4321);
+                var outcome = page.lastUserWaitOutcome();
                 var hidden = page.hide();
                 var missing = RoCat.secureStorage.get("token");
                 RoCat.secureStorage.set("token", "s3cret");
                 var got = RoCat.secureStorage.get("token");
                 RoCat.secureStorage.remove("token");
-                return [shown, visible, waited, hidden, String(missing), got,
+                return [shown, visible, waited, outcome.seq + ":" + outcome.outcome,
+                    hidden, String(missing), got,
                     String(RoCat.secureStorage.get("token"))].join("|");
             }
         """.trimIndent()
         val result = engine.execute(script(source), env)
-        assertEquals(ScriptResult.Success("true|true|done|true|null|s3cret|null"), result)
+        assertEquals(
+            ScriptResult.Success("true|true|done|1:done|true|null|s3cret|null"),
+            result,
+        )
         assertTrue(browser.calls.contains("waitForUser:4321"))
+        assertTrue(browser.calls.contains("lastUserWaitOutcome"))
         assertTrue(settings.secure.isEmpty())
     }
 }

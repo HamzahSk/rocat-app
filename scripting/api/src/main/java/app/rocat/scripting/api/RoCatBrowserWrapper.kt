@@ -399,6 +399,24 @@ var RoCatBrowser = (function () {
         return RoCatPage.waitForUser((typeof timeoutMs === "number") ? timeoutMs : 300000);
     };
 
+    // How the last overlay wait ended: {seq, outcome, atMs} with outcome
+    // "done" (Selesai) / "cancelled" (Batalkan tunggu) / "" (none recorded
+    // for the current popup; showing the overlay clears it, seq keeps
+    // increasing). Lets a polling script notice the overlay buttons
+    // without parking in waitForUser.
+    Page.prototype.lastUserWaitOutcome = function () {
+        var empty = { seq: 0, outcome: "", atMs: 0 };
+        if (!hasPage() || !RoCatPage.lastUserWaitOutcome) return empty;
+        try {
+            var parsed = JSON.parse(RoCatPage.lastUserWaitOutcome() || "{}");
+            return {
+                seq: (typeof parsed.seq === "number") ? parsed.seq : 0,
+                outcome: (typeof parsed.outcome === "string") ? parsed.outcome : "",
+                atMs: (typeof parsed.atMs === "number") ? parsed.atMs : 0
+            };
+        } catch (e) { return empty; }
+    };
+
     // ============ Browser Class ============
 
     function Browser() {
@@ -498,7 +516,8 @@ var page = (function () {
         show: function () { return current().show(); },
         hide: function () { return current().hide(); },
         isVisible: function () { return current().isVisible(); },
-        waitForUser: function (timeoutMs) { return current().waitForUser(timeoutMs); }
+        waitForUser: function (timeoutMs) { return current().waitForUser(timeoutMs); },
+        lastUserWaitOutcome: function () { return current().lastUserWaitOutcome(); }
     };
 })();
 
@@ -508,15 +527,33 @@ var page = (function () {
 // this wrapper runs before RoCat exists) it stays undefined; Rhino scripts
 // use the synchronous page.show()/hide()/waitForUser() above.
 // open(url, options) shows the overlay first, then navigates, and resolves
-// the browser object. fill/type/click/waitForSelector/waitForUrl resolve
-// booleans (timeouts resolve false, they do not throw); goto resolves the
-// browser object for chaining; evaluate resolves the page value; cookies
-// resolves [{name, value, domain, path, ...}]; url/screenshot resolve
-// strings; waitForUser resolves "done" | "cancelled" | "timeout".
+// the browser object — except open(url, {show: false}), which navigates in
+// the background WITHOUT showing the overlay (headless flow; show it later
+// only if a challenge needs the user). fill/type/click/waitForSelector/
+// waitForUrl resolve booleans (timeouts resolve false, they do not throw);
+// goto resolves the browser object for chaining; evaluate resolves the page
+// value; cookies resolves [{name, value, domain, path, ...}];
+// url/screenshot resolve strings; waitForUser resolves
+// "done" | "cancelled" | "timeout"; isVisible resolves a boolean;
+// lastUserWaitOutcome resolves {seq, outcome, atMs} (outcome "done" /
+// "cancelled" / "" — see page.lastUserWaitOutcome). Polling evaluate +
+// lastUserWaitOutcome while the overlay is shown is the auto-close flow:
+// waitForUser would park the serialized queue and block those polls.
 (function () {
     if (typeof RoCat === "undefined" || typeof Promise === "undefined" ||
             typeof pageAsync === "undefined" || typeof RoCatPageAsync === "undefined") {
         return;
+    }
+    function parseOutcome(raw) {
+        var empty = { seq: 0, outcome: "", atMs: 0 };
+        try {
+            var parsed = (typeof raw === "string") ? JSON.parse(raw || "{}") : (raw || {});
+            return {
+                seq: (typeof parsed.seq === "number") ? parsed.seq : 0,
+                outcome: (typeof parsed.outcome === "string") ? parsed.outcome : "",
+                atMs: (typeof parsed.atMs === "number") ? parsed.atMs : 0
+            };
+        } catch (e) { return empty; }
     }
     function successOf(res) {
         if (typeof res === "boolean") return res;
@@ -571,7 +608,13 @@ var page = (function () {
             screenshot: function (options) { return pageAsync.screenshot(options); },
             show: function () { return pageAsync.show(); },
             hide: function () { return pageAsync.hide(); },
+            isVisible: function () {
+                return pageAsync.isVisible().then(function (v) { return v === true; });
+            },
             waitForUser: function (timeoutMs) { return pageAsync.waitForUser(timeoutMs); },
+            lastUserWaitOutcome: function () {
+                return pageAsync.lastUserWaitOutcome().then(parseOutcome);
+            },
             close: function () {
                 return pageAsync.close().then(function () { return true; });
             }
@@ -581,14 +624,27 @@ var page = (function () {
     RoCat.browser = {
         open: function (url, options) {
             var browser = makeBrowser();
-            return pageAsync.show().then(function () {
+            var navigate = function () {
                 if (url) return pageAsync.goto(url, options || {});
                 return null;
-            }).then(function () { return browser; });
+            };
+            // {show: false}: background/headless navigation, no overlay.
+            // Default (no options / show not false) keeps the old
+            // show-then-navigate behaviour.
+            if (options && options.show === false) {
+                return Promise.resolve().then(navigate).then(function () { return browser; });
+            }
+            return pageAsync.show().then(navigate).then(function () { return browser; });
         },
         show: function () { return pageAsync.show(); },
         hide: function () { return pageAsync.hide(); },
-        waitForUser: function (timeoutMs) { return pageAsync.waitForUser(timeoutMs); }
+        isVisible: function () {
+            return pageAsync.isVisible().then(function (v) { return v === true; });
+        },
+        waitForUser: function (timeoutMs) { return pageAsync.waitForUser(timeoutMs); },
+        lastUserWaitOutcome: function () {
+            return pageAsync.lastUserWaitOutcome().then(parseOutcome);
+        }
     };
 })();
 """

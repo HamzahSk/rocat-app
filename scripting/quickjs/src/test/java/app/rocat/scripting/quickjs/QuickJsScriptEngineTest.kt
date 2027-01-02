@@ -359,6 +359,52 @@ class QuickJsScriptEngineTest {
     }
 
     @Test
+    fun `rocat browser open show false stays headless and outcome polls`() = runBlocking {
+        val browser = FakeBrowser()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> FetchResult(200, emptyMap(), "") },
+            browser = browser,
+            settings = FakeSettings(),
+        )
+        val source = """
+            async function main() {
+                // Background flow: navigate without showing the overlay.
+                const b = await RoCat.browser.open("https://example.com/login", { show: false });
+                const parts = [];
+                parts.push(await b.isVisible());
+                parts.push(await RoCat.browser.isVisible());
+                parts.push(await b.url());
+                // Challenge appears: show, poll outcome + probe, auto-hide.
+                parts.push(await b.show());
+                parts.push(await b.isVisible());
+                const outcome = await b.lastUserWaitOutcome();
+                parts.push(outcome.seq + ":" + outcome.outcome + ":" + outcome.atMs);
+                const viaRoCat = await RoCat.browser.lastUserWaitOutcome();
+                parts.push(viaRoCat.outcome);
+                parts.push(page.lastUserWaitOutcome().outcome);
+                parts.push(await b.hide());
+                parts.push(await b.isVisible());
+                // Default open still shows first (compatibility).
+                const b2 = await RoCat.browser.open("https://example.com/other");
+                parts.push(await b2.isVisible());
+                return parts.join("|");
+            }
+        """.trimIndent()
+        assertEquals(
+            "false|false|https://example.com/login|true|true|" +
+                "2:cancelled:1730000000000|cancelled|cancelled|true|false|true",
+            successValue(engine.execute(script(source), env)),
+        )
+        // show:false navigated with no preceding show; the only shows are
+        // the explicit challenge show and the default open at the end.
+        val firstOpen = browser.calls.indexOf("open:https://example.com/login")
+        assertTrue(firstOpen >= 0)
+        assertTrue(browser.calls.subList(0, firstOpen).none { it == "show" })
+        assertEquals(2, browser.calls.count { it == "show" })
+        assertTrue(browser.calls.contains("lastUserWaitOutcome"))
+    }
+
+    @Test
     fun `watchdog interrupts infinite loop but not async waiting`() = runBlocking {
         val fastEngine = QuickJsScriptEngine(client, cpuTimeoutMillis = 500)
         val loop = fastEngine.execute(script("while (true) {}"), environment)
@@ -645,6 +691,11 @@ class QuickJsScriptEngineTest {
             calls += "waitForUser:$timeoutMs"
             visible = false
             return userWaitResult
+        }
+        var userWaitOutcomeJson = "{\"seq\":2,\"outcome\":\"cancelled\",\"atMs\":1730000000000}"
+        override fun lastUserWaitOutcome(): String {
+            calls += "lastUserWaitOutcome"
+            return userWaitOutcomeJson
         }
     }
 

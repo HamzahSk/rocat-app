@@ -1503,13 +1503,35 @@ async function login() {
 - Metode browser (semua async): `goto`, `fill`, `type`, `click`,
   `evaluate(jsString)`, `cookies`, `waitForSelector(sel, ms)`,
   `waitForUrl(pattern, ms)` (substring atau pola RegExp), `url`,
-  `screenshot`, `show`, `hide`, `waitForUser(ms)`, `close`.
+  `screenshot`, `show`, `hide`, `isVisible`, `waitForUser(ms)`,
+  `lastUserWaitOutcome`, `close`.
   `fill`/`click`/`waitFor*` resolve `boolean` (timeout = `false`).
-- `page.show()`/`page.hide()`/`page.waitForUser(ms)` versi sinkron, dan
-  `pageAsync.*` versi Promise-nya.
-- Overlay Canvas menampilkan judul+URL dan tombol **Selesai**/**Batal**
-  yang menyelesaikan `waitForUser`. `waitForUser` otomatis menampilkan
-  overlay dan menyembunyikannya lagi sebelum return.
+- `RoCat.browser.open(url, { show: false })` menavigasi **di latar**
+  (headless, tanpa popup overlay) — pakai ini untuk alur otomatis, lalu
+  `browser.show()` hanya bila tantangan (captcha/Cloudflare/verifikasi
+  HP) benar-benar muncul. Tanpa opsi, `open(url)` tetap perilaku lama:
+  overlay ditampilkan dulu, baru navigasi.
+- Pola popup yang menutup sendiri: setelah `show()`, script mem-poll
+  probe tantangan lewat `evaluate` selagi overlay tampil; begitu lolos,
+  script memanggil `hide()` sendiri dan alur lanjut otomatis — user
+  tidak perlu menekan Selesai. Jangan pakai `waitForUser` untuk pola
+  ini: ia memarkir queue `pageAsync` terserialisasi sehingga poll
+  `evaluate` tidak bisa jalan bersamanya. Sebagai gantinya poll
+  `browser.lastUserWaitOutcome()` (juga di `RoCat.browser`) yang resolve
+  `{ seq, outcome, atMs }`: `outcome` = `"done"` (Selesai) /
+  `"cancelled"` (Batalkan tunggu / run dibatalkan) / `""` (belum ada
+  outcome untuk popup saat ini). Menampilkan overlay membersihkan
+  outcome lama; `seq` terus naik di setiap outcome baru, jadi bandingkan
+  `seq` untuk membedakan outcome baru dari yang lama. Tombol
+  Selesai/Batalkan tunggu tetap fallback manual. `browser.isVisible()`
+  resolve boolean apakah overlay sedang tampil.
+- `page.show()`/`page.hide()`/`page.isVisible()`/`page.waitForUser(ms)`/
+  `page.lastUserWaitOutcome()` versi sinkron (outcome berupa objek
+  `{seq, outcome, atMs}`), dan `pageAsync.*` versi Promise-nya.
+- Overlay Canvas menampilkan judul+URL dan tombol **Selesai**/**Batalkan
+  tunggu** yang menyelesaikan `waitForUser` dan mencatat outcome di atas.
+  `waitForUser` otomatis menampilkan overlay dan menyembunyikannya lagi
+  sebelum return.
 - Tombol **Batal** di Canvas membatalkan run yang sedang berjalan
   (termasuk penantian `waitForUser`); log progress tetap terlihat.
 - Batas jujur: cookie jar WebView/OkHttp **bersama app-wide**, bukan

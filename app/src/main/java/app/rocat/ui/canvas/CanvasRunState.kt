@@ -14,10 +14,19 @@ package app.rocat.ui.canvas
  * silently swallowed by a job guard behind an already-enabled button, and a
  * stale completion (superseded/cancelled run reporting late) can never
  * overwrite the state of the run that replaced it.
+ *
+ * A run's [CanvasRunState.kind] is explicit (never inferred from the
+ * function name — a button handler may literally be named `onLaunch`):
+ * an automatic render may supersede only a previous [CanvasRunKind.ON_LAUNCH]
+ * render, never a [CanvasRunKind.HANDLER] run. That asymmetry is the fix
+ * for handlers being cancelled by re-renders; see [CanvasLaunchGate].
  */
 enum class CanvasRunPhase { IDLE, RUNNING, CANCELLING }
 
 enum class CanvasRunOutcome { SUCCEEDED, FAILED, CANCELLED }
+
+/** Automatic canvas render vs user-triggered button/grid handler. */
+enum class CanvasRunKind { ON_LAUNCH, HANDLER }
 
 data class CanvasRunState(
     val phase: CanvasRunPhase = CanvasRunPhase.IDLE,
@@ -25,19 +34,31 @@ data class CanvasRunState(
     val runId: Long = 0L,
     /** JS function of the current run (`onLaunch` or a button handler). */
     val functionName: String? = null,
+    /** Kind of the current run; `null` while idle. */
+    val kind: CanvasRunKind? = null,
     /** Final output/error text shown in the Output card. */
     val output: String = "",
     val lastOutcome: CanvasRunOutcome? = null,
 ) {
     val isBusy: Boolean get() = phase != CanvasRunPhase.IDLE
 
+    /** A button/grid handler is running or still cancelling. */
+    val isHandlerBusy: Boolean get() = isBusy && kind == CanvasRunKind.HANDLER
+
+    /** An automatic `onLaunch` render is running or still cancelling. */
+    val isOnLaunchBusy: Boolean get() = isBusy && kind == CanvasRunKind.ON_LAUNCH
+
     /**
-     * Starts a handler run. Returns `null` when a run is already busy
+     * Starts a run from idle. Returns `null` when a run is already busy
      * (running *or still cancelling*) — the caller must not launch a second
      * execution, and the UI keeps buttons disabled so the tap is not lost
      * silently.
      */
-    fun start(runId: Long, functionName: String): CanvasRunState? =
+    fun start(
+        runId: Long,
+        functionName: String,
+        kind: CanvasRunKind = CanvasRunKind.HANDLER,
+    ): CanvasRunState? =
         if (isBusy) {
             null
         } else {
@@ -45,24 +66,34 @@ data class CanvasRunState(
                 phase = CanvasRunPhase.RUNNING,
                 runId = runId,
                 functionName = functionName,
+                kind = kind,
                 output = "",
                 lastOutcome = null,
             )
         }
 
     /**
-     * Starts a run that replaces whatever is in flight (canvas rebuild /
-     * `onLaunch` re-render). The caller cancels the previous job; its late
-     * completion carries the old [runId] and is ignored by [finish].
+     * Starts an `onLaunch` render replacing a still-running previous
+     * `onLaunch` render (source changed again mid-render). Returns `null`
+     * when a handler run is busy — a render must never cancel a handler;
+     * the caller parks/ignores it instead ([CanvasLaunchGate]). From idle
+     * this is equivalent to [start] with [CanvasRunKind.ON_LAUNCH]. The
+     * caller cancels the replaced job; its late completion carries the old
+     * [runId] and is ignored by [finish].
      */
-    fun supersede(runId: Long, functionName: String): CanvasRunState =
-        CanvasRunState(
-            phase = CanvasRunPhase.RUNNING,
-            runId = runId,
-            functionName = functionName,
-            output = "",
-            lastOutcome = null,
-        )
+    fun supersedeOnLaunch(runId: Long, functionName: String): CanvasRunState? =
+        if (isHandlerBusy) {
+            null
+        } else {
+            CanvasRunState(
+                phase = CanvasRunPhase.RUNNING,
+                runId = runId,
+                functionName = functionName,
+                kind = CanvasRunKind.ON_LAUNCH,
+                output = "",
+                lastOutcome = null,
+            )
+        }
 
     /**
      * Batal pressed: RUNNING -> CANCELLING. Returns `null` when there is
@@ -97,6 +128,7 @@ data class CanvasRunState(
         return copy(
             phase = CanvasRunPhase.IDLE,
             functionName = null,
+            kind = null,
             output = when (effective) {
                 CanvasRunOutcome.SUCCEEDED -> normalizeOutput(message)
                 CanvasRunOutcome.FAILED -> message

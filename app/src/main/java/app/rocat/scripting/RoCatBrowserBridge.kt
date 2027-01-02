@@ -111,4 +111,7 @@ class RoCatBrowserBridge(private val manager: HeadlessWebViewManager) : ScriptBr
 
     override fun waitForUser(timeoutMs: Long): String =
         runCatching { manager.waitForUser(timeoutMs) }.getOrDefault("timeout")
+
+    override fun lastUserWaitOutcome(): String =
+        runCatching { manager.lastUserWaitOutcome() }.getOrDefault("")
 }

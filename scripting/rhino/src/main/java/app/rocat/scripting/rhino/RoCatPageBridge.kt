@@ -99,6 +99,8 @@ internal class RoCatPageBridge(
         put("waitForUser", this, PageFn { args ->
             browser.waitForUser(pageArgLong(args, 0, DEFAULT_USER_WAIT_MS))
         })
+        // JSON {"seq","outcome","atMs"}; see ScriptBrowserBridge.
+        put("lastUserWaitOutcome", this, PageFn { browser.lastUserWaitOutcome() })
     }
 
     override fun getClassName(): String = "RoCatPageBridge"

@@ -199,6 +199,20 @@ interface ScriptBrowserBridge {
      */
     fun waitForUser(timeoutMs: Long): String = "timeout"
 
+    /**
+     * How the last overlay user wait ended, as JSON:
+     * `{"seq":3,"outcome":"done","atMs":1730000000000}` where outcome is
+     * `"done"` (Selesai), `"cancelled"` (Batalkan tunggu / run cancelled),
+     * or `""` with `atMs:0` when nothing is recorded for the current popup.
+     * `seq` increases on every recorded outcome and is not reset by
+     * [show]; showing the overlay clears the recorded outcome so a stale
+     * one is never read as new. This lets a script poll a challenge probe
+     * itself (auto-close on solve) while still noticing the overlay
+     * buttons, instead of parking in [waitForUser] — which serializes the
+     * async page queue and would block those probe polls.
+     */
+    fun lastUserWaitOutcome(): String = ""
+
     companion object {
         /** Default per-call timeout used by `open` / `waitForSelector`. */
         const val DEFAULT_TIMEOUT_MS: Long = 15_000L

@@ -89,28 +89,51 @@ class CanvasRunStateTest {
     }
 
     @Test
-    fun `stale finish from a superseded run is ignored`() {
-        val first = CanvasRunState().start(runId = 1, functionName = "buatAkun")!!
-        val rebuilt = first.supersede(runId = 2, functionName = "onLaunch")
+    fun `stale finish from a superseded onLaunch render is ignored`() {
+        val first = CanvasRunState()
+            .start(runId = 1, functionName = "onLaunch", kind = CanvasRunKind.ON_LAUNCH)!!
+        val rebuilt = first.supersedeOnLaunch(runId = 2, functionName = "onLaunch")!!
         assertEquals(CanvasRunPhase.RUNNING, rebuilt.phase)
         assertEquals(2L, rebuilt.runId)
+        assertEquals(CanvasRunKind.ON_LAUNCH, rebuilt.kind)
 
-        // The replaced run reporting late must not touch the new run.
+        // The replaced render reporting late must not touch the new run.
         assertNull(rebuilt.finish(1, CanvasRunOutcome.FAILED, "Error: lama"))
         assertNull(rebuilt.finish(1, CanvasRunOutcome.CANCELLED, ""))
 
         val finished = rebuilt.finish(2, CanvasRunOutcome.SUCCEEDED, "")!!
         assertEquals(CanvasRunPhase.IDLE, finished.phase)
+        assertNull(finished.kind)
         // Finishing twice is stale too.
         assertNull(finished.finish(2, CanvasRunOutcome.FAILED, "Error: dobel"))
     }
 
     @Test
-    fun `supersede replaces a cancelling run`() {
+    fun `supersedeOnLaunch never replaces a handler run`() {
+        // The phone bug: a re-render cancelled the running Buat Akun
+        // handler. A render may only replace a previous render.
+        val handler = CanvasRunState().start(runId = 1, functionName = "buatAkun")!!
+        assertEquals(CanvasRunKind.HANDLER, handler.kind)
+        assertTrue(handler.isHandlerBusy)
+        assertFalse(handler.isOnLaunchBusy)
+        assertNull(handler.supersedeOnLaunch(runId = 2, functionName = "onLaunch"))
+
+        // Also while the handler is still cancelling after Batal.
+        val cancelling = handler.requestCancel()!!
+        assertNull(cancelling.supersedeOnLaunch(runId = 2, functionName = "onLaunch"))
+
+        // Even a handler literally named onLaunch is a handler: kind is
+        // explicit, never inferred from the function name.
+        val namedOnLaunch = CanvasRunState().start(runId = 1, functionName = "onLaunch")!!
+        assertNull(namedOnLaunch.supersedeOnLaunch(runId = 2, functionName = "onLaunch"))
+    }
+
+    @Test
+    fun `supersedeOnLaunch replaces a cancelling onLaunch render`() {
         val cancelling = CanvasRunState()
-            .start(runId = 1, functionName = "buatAkun")!!
+            .start(runId = 1, functionName = "onLaunch", kind = CanvasRunKind.ON_LAUNCH)!!
             .requestCancel()!!
-        val rebuilt = cancelling.supersede(runId = 2, functionName = "onLaunch")
+        val rebuilt = cancelling.supersedeOnLaunch(runId = 2, functionName = "onLaunch")!!
         assertEquals(CanvasRunPhase.RUNNING, rebuilt.phase)
         assertEquals("onLaunch", rebuilt.functionName)
         assertNull(rebuilt.finish(1, CanvasRunOutcome.CANCELLED, ""))

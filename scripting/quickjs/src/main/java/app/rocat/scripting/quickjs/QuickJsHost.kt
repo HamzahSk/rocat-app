@@ -432,6 +432,7 @@ internal class QuickJsHost(
             "waitForUser" -> JsonPrimitive(
                 browser.waitForUser(p.long("timeoutMs", DEFAULT_USER_WAIT_TIMEOUT)),
             )
+            "lastUserWaitOutcome" -> JsonPrimitive(browser.lastUserWaitOutcome())
             else -> error("Unknown RoCatPage method: $method")
         }
     }

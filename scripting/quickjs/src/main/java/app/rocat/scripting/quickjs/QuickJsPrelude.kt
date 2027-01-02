@@ -671,7 +671,8 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             isVisible: function () { return pageCall("isVisible", {}); },
             waitForUser: function (timeoutMs) {
                 return pageCall("waitForUser", { timeoutMs: numArg(timeoutMs, 300000) });
-            }
+            },
+            lastUserWaitOutcome: function () { return pageCall("lastUserWaitOutcome", {}); }
         };
         // Promise queue over the single WebView: concurrent async callers
         // (Promise.all) run their page operations strictly one at a time.
@@ -695,7 +696,7 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             "waitForSelector", "waitForLoad", "waitForTimeout", "evaluate", "screenshot",
             "scrollTo", "scrollBottom", "cookies", "setCookie", "clearCookies",
             "goBack", "goForward", "reload", "stop", "close",
-            "show", "hide", "waitForUser"];
+            "show", "hide", "isVisible", "waitForUser", "lastUserWaitOutcome"];
         globalThis.pageAsync = {};
         pageMethods.forEach(function (method) {
             globalThis.pageAsync[method] = queuedPage("page", method);
