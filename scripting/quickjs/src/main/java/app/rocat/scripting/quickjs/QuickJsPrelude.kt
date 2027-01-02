@@ -1136,7 +1136,7 @@ internal const val QUICKJS_PRELUDE_JS: String = """
                     call("setResult", { value: serializeResult(result, mode || "execute") });
                 }
             } catch (e) {
-                call("setError", { value: String((e && e.stack) || e) });
+                call("setError", { value: String(e && e.message ? (e.name || "Error") + ": " + e.message + (e.stack ? "\n" + e.stack : "") : e) });
             } finally {
                 globalThis.__rocatClearAllTimers();
                 call("finish", {});
@@ -1152,7 +1152,7 @@ internal const val QUICKJS_PRELUDE_JS: String = """
                 var result = await fn.apply(null, args || []);
                 call("setResult", { value: serializeResult(result, mode || "invoke") });
             } catch (e) {
-                call("setError", { value: String((e && e.stack) || e) });
+                call("setError", { value: String(e && e.message ? (e.name || "Error") + ": " + e.message + (e.stack ? "\n" + e.stack : "") : e) });
             } finally {
                 globalThis.__rocatClearAllTimers();
                 call("finish", {});

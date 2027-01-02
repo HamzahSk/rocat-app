@@ -460,7 +460,7 @@ class QuickJsScriptEngineTest {
     fun `cancelling a handler waiting on fetchAsync cancels the call`() = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody("lambat")
-                .setHeadersDelay(10, TimeUnit.SECONDS),
+                .setHeadersDelay(2_500, TimeUnit.MILLISECONDS),
         )
         val url = server.url("/otp").toString()
         var outcome: String? = null
