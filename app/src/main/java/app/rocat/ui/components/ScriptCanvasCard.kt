@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Shared container for the script canvas cards (Tahap 24.3). Rounds the corners to
- * 20.dp and animates the elevation between 2.dp and 8.dp while [interactionSource] is
+ * 16.dp and animates the elevation between 2.dp and 8.dp while [interactionSource] is
  * pressed, so interactive cards react with a soft shadow lift and static cards still
  * get a deeper, softer drop shadow than the default.
  */
@@ -36,7 +36,7 @@ internal fun ScriptCanvasCard(
         label = "scriptCardElevation",
     )
     ElevatedCard(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.elevatedCardColors(
             containerColor = containerColor,
             contentColor = contentColor,

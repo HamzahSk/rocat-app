@@ -104,7 +104,7 @@ fun JsonLogCard(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp),
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp),
                 )
             }
             Box {
@@ -115,7 +115,7 @@ fun JsonLogCard(
                         .fillMaxWidth()
                         .heightIn(max = 280.dp)
                         .verticalScroll(rememberScrollState())
-                        .padding(12.dp),
+                        .padding(16.dp),
                 )
                 if (allowCopy && pretty.isNotBlank()) {
                     TextButton(

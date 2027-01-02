@@ -437,7 +437,12 @@ private class RoCatUiBridge(
 
     init {
         put("addInput", this, Fn { args -> runSafe { ui.addInput(argString(args, 0), argString(args, 1)) } })
-        put("addButton", this, Fn { args -> runSafe { ui.addButton(argString(args, 0), argString(args, 1)) } })
+        put("addButton", this, Fn { args ->
+            runSafe {
+                val (variant, icon, width) = argButtonOptions(args, 2)
+                ui.addButton(argString(args, 0), argString(args, 1), variant, icon, width)
+            }
+        })
         put("thumbnailPreview", this, Fn { args -> runSafe { ui.thumbnailPreview(argString(args, 0)) } })
         put("videoPreview", this, Fn { args -> runSafe { ui.videoPreview(argString(args, 0)) } })
         put("addImage", this, Fn { args ->
@@ -620,6 +625,26 @@ private class RoCatUiBridge(
             }.toMap()
         } catch (_: Exception) {
             emptyMap()
+        }
+    }
+
+    /**
+     * Reads the button style options argument: an object
+     * `{ variant, icon, width }`, a variant string shorthand, or nothing.
+     * Unknown values pass through; the canvas normalises them to defaults.
+     */
+    private fun argButtonOptions(args: Array<out Any?>, index: Int): Triple<String, String, String> {
+        val value = args.getOrNull(index) ?: return Triple("", "", "")
+        if (value === Undefined.instance) return Triple("", "", "")
+        if (value !is Scriptable) return Triple(Context.toString(value), "", "")
+        val json = argJson(args, index)
+        if (json.isBlank()) return Triple("", "", "")
+        return try {
+            val obj = Json.parseToJsonElement(json) as? JsonObject ?: return Triple("", "", "")
+            fun field(key: String) = (obj[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            Triple(field("variant"), field("icon"), field("width"))
+        } catch (_: Exception) {
+            Triple("", "", "")
         }
     }
 

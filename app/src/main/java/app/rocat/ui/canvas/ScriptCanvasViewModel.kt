@@ -26,6 +26,9 @@ import app.rocat.scripting.api.model.Script
 import app.rocat.storage.StorageManager
 import app.rocat.ui.components.ScriptUIComponent
 import app.rocat.ui.components.fieldValue
+import normalizeButtonIcon
+import normalizeButtonVariant
+import normalizeButtonWidth
 import app.rocat.ui.components.parseBadgeGroup
 import app.rocat.ui.components.parseComponents
 import app.rocat.ui.components.parseGrid
@@ -279,6 +282,17 @@ class ScriptCanvasViewModel(
         override fun addInput(id: String, hint: String) = postUi(uiSession) { addOrReplaceInput(id, hint) }
         override fun addButton(label: String, functionName: String) = postUi(uiSession) {
             uiComponents.add(ScriptUIComponent.Button(label, functionName))
+        }
+        override fun addButton(label: String, functionName: String, variant: String, icon: String, width: String) = postUi(uiSession) {
+            uiComponents.add(
+                ScriptUIComponent.Button(
+                    label = label,
+                    functionName = functionName,
+                    variant = normalizeButtonVariant(variant),
+                    icon = normalizeButtonIcon(icon),
+                    width = normalizeButtonWidth(width),
+                ),
+            )
         }
         override fun thumbnailPreview(url: String) = postUi(uiSession) {
             uiComponents.add(ScriptUIComponent.Image(url = url, headers = resolveHeaders(emptyMap(), url)))

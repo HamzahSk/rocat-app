@@ -80,7 +80,11 @@ var RoCat = (function () {
             if (type === "clear" || type === "reset") { RoCatUI.clear(); return; }
             if (type === "input") { RoCatUI.addInput(pick(item, "id", ""), pick(item, "hint", "")); return; }
             if (type === "button") {
-                RoCatUI.addButton(pick(item, "label", ""), pick(item, "fn", "") || pick(item, "function", "") || pick(item, "onClick", ""));
+                RoCatUI.addButton(pick(item, "label", ""), pick(item, "fn", "") || pick(item, "function", "") || pick(item, "onClick", ""), {
+                    variant: pick(item, "variant", ""),
+                    icon: pick(item, "icon", ""),
+                    width: pick(item, "width", "")
+                });
                 return;
             }
             if (type === "image") {

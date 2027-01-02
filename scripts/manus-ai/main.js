@@ -91,13 +91,13 @@ function renderDashboard(info) {
   if (!cooldown.allowed && cooldown.reason === 'success') {
     u.addAlert('Cooldown buat akun aktif (±' + Math.ceil(cooldown.retryAfterMs / 60000) + ' menit lagi). Login akun yang ada tetap bisa.', 'warning');
   }
-  u.addButton('Buat Akun', 'onCreateAccount');
-  u.addButton('Login', 'onLoginMenu');
-  u.addButton('Buat Task', 'onCreateTaskMenu');
-  u.addButton('Ganti Akun', 'onAccountsMenu');
-  u.addButton('Ekspor Session', 'onExportMenu');
-  u.addButton('Logout', 'onLogout');
-  u.addButton('Muat Ulang', 'onLaunch');
+  u.addButton('Buat Akun', 'onCreateAccount', { variant: 'primary', icon: 'add', width: 'full' });
+  u.addButton('Login', 'onLoginMenu', { variant: 'tonal', icon: 'login', width: 'half' });
+  u.addButton('Ganti Akun', 'onAccountsMenu', { variant: 'tonal', icon: 'swap', width: 'half' });
+  u.addButton('Buat Task', 'onCreateTaskMenu', { variant: 'primary', icon: 'task', width: 'full' });
+  u.addButton('Ekspor Session', 'onExportMenu', { variant: 'outlined', icon: 'share', width: 'half' });
+  u.addButton('Logout', 'onLogout', { variant: 'destructive-outlined', icon: 'logout', width: 'half' });
+  u.addButton('Muat Ulang', 'onLaunch', { variant: 'text', icon: 'refresh', width: 'full' });
 }
 
 function onLaunch() {
@@ -146,17 +146,17 @@ function onLoginMenu() {
   var active = d.store.activeAccount();
   if (active && active.secret && active.secret.password) {
     u.addAlert('Akun aktif (' + (active.meta.email || '-') + ') punya password tersimpan. Tombol "Login Akun Tersimpan" memakainya tanpa menampilkan password.', 'info');
-    u.addButton('Login Akun Tersimpan', 'onLoginStored');
+    u.addButton('Login Akun Tersimpan', 'onLoginStored', { variant: 'primary', icon: 'login', width: 'full' });
   }
   u.addText('Login email + password (captcha manual di WebView):', 'title');
   u.addInput('login_email', 'Email Manus');
   u.addInput('login_password', 'Password Manus');
-  u.addButton('Login Email + Password', 'onLoginPassword');
+  u.addButton('Login Email + Password', 'onLoginPassword', { variant: 'primary', icon: 'login', width: 'full' });
   u.addText('Login paste cookie (header Cookie lengkap atau session_id saja):', 'title');
   u.addInput('login_cookie', 'session_id=… atau nilai session_id');
-  u.addButton('Login via Cookie', 'onLoginCookie');
-  u.addButton('Login Manual di WebView', 'onLoginManual');
-  u.addButton('← Kembali', 'onLaunch');
+  u.addButton('Login via Cookie', 'onLoginCookie', { variant: 'tonal', icon: 'key', width: 'half' });
+  u.addButton('Login Manual', 'onLoginManual', { variant: 'tonal', icon: 'account', width: 'half' });
+  u.addButton('Kembali', 'onLaunch', { variant: 'text', icon: 'back', width: 'auto' });
 }
 
 function onLoginStored() {
@@ -206,8 +206,8 @@ function onCreateTaskMenu() {
   u.addText('Buat Task Manus', 'heading');
   u.addAlert('Task dibuat lewat otomasi UI manus.im/app di WebView (API task creation Manus tidak terdokumentasi), lalu dipantau via API sampai selesai/berhenti berubah. Bila WebView belum login, kamu diminta login manual dulu.', 'info');
   u.addInput('task_prompt', 'Prompt task untuk Manus…');
-  u.addButton('Kirim Task', 'onCreateTask');
-  u.addButton('← Kembali', 'onLaunch');
+  u.addButton('Kirim Task', 'onCreateTask', { variant: 'primary', icon: 'send', width: 'full' });
+  u.addButton('Kembali', 'onLaunch', { variant: 'text', icon: 'back', width: 'auto' });
 }
 
 function renderTaskResult(task) {
@@ -227,11 +227,11 @@ function renderTaskResult(task) {
       if (file.url) {
         var handler = 'onDownloadFile_' + index;
         globalThis[handler] = function () { return downloadFile(index); };
-        u.addButton('Unduh ' + (file.name || 'file ' + (index + 1)), handler);
+        u.addButton('Unduh ' + (file.name || 'file ' + (index + 1)), handler, { variant: 'tonal', icon: 'download', width: 'full' });
       }
     });
   }
-  u.addButton('← Dashboard', 'onLaunch');
+  u.addButton('Dashboard', 'onLaunch', { variant: 'text', icon: 'home', width: 'auto' });
 }
 
 function downloadFile(index) {
@@ -288,10 +288,10 @@ function onAccountsMenu() {
       return onLaunch();
     };
     globalThis[deleteHandler] = function () { return confirmDelete(account); };
-    if (!isActive) u.addButton('Pakai ' + (account.email || account.id), switchHandler);
-    u.addButton('Hapus ' + (account.email || account.id), deleteHandler);
+    if (!isActive) u.addButton('Pakai Akun Ini', switchHandler, { variant: 'tonal', icon: 'check', width: 'half' });
+    u.addButton('Hapus Akun', deleteHandler, { variant: 'destructive-outlined', icon: 'delete', width: isActive ? 'full' : 'half' });
   });
-  u.addButton('← Kembali', 'onLaunch');
+  u.addButton('Kembali', 'onLaunch', { variant: 'text', icon: 'back', width: 'auto' });
 }
 
 function confirmDelete(account) {
@@ -306,8 +306,8 @@ function confirmDelete(account) {
     alertBox('Akun dihapus dari perangkat.', 'success');
     return onAccountsMenu();
   };
-  u.addButton('Ya, Hapus Permanen', handler);
-  u.addButton('Batal', 'onAccountsMenu');
+  u.addButton('Ya, Hapus Permanen', handler, { variant: 'destructive', icon: 'delete', width: 'full' });
+  u.addButton('Batal', 'onAccountsMenu', { variant: 'outlined', width: 'full' });
   return Promise.resolve();
 }
 
@@ -334,9 +334,9 @@ function onExportMenu() {
   } else {
     u.addAlert('Kode pairing berisi session_id terenkripsi passphrase (SHA-256 keystream XOR + HMAC-SHA-256). Password tidak ikut. Kode ditampilkan sekali untuk disalin — perlakukan seperti password dan jangan bagikan passphrase-nya lewat jalur yang sama.', 'info');
     u.addInput('export_passphrase', 'Passphrase ekspor (min. 8 karakter)');
-    u.addButton('Buat Kode Pairing', 'onExportSession');
+    u.addButton('Buat Kode Pairing', 'onExportSession', { variant: 'primary', icon: 'key', width: 'full' });
   }
-  u.addButton('← Kembali', 'onLaunch');
+  u.addButton('Kembali', 'onLaunch', { variant: 'text', icon: 'back', width: 'auto' });
 }
 
 function onExportSession(inputs) {
@@ -369,7 +369,7 @@ function onExportSession(inputs) {
   u.addAlert('Salin kode ini sekarang dan impor di roccky_bot dengan passphrase yang sama. Kode tidak disimpan dan tidak akan ditampilkan lagi.', 'warning');
   if (u.addJsonLog) u.addJsonLog(code, 'Kode pairing Manus', true);
   else u.addText(code, 'body');
-  u.addButton('← Dashboard', 'onLaunch');
+  u.addButton('Dashboard', 'onLaunch', { variant: 'text', icon: 'home', width: 'auto' });
   return Promise.resolve();
 }
 

@@ -20,6 +20,18 @@ interface ScriptUiBridge {
      */
     fun addButton(label: String, functionName: String)
 
+    /**
+     * Styled variant of [addButton]: [variant] is `primary`/`tonal`/
+     * `secondary`/`outlined`/`text`/`destructive`/`destructive-outlined`,
+     * [icon] an allowlisted Material icon name (unknown = no icon) and
+     * [width] `auto`/`full`/`half`. The default implementation delegates to
+     * the plain [addButton] so existing implementations and test recorders
+     * keep working unchanged; the canvas overrides this overload.
+     */
+    fun addButton(label: String, functionName: String, variant: String, icon: String, width: String) {
+        addButton(label, functionName)
+    }
+
     /** Renders the image at [url] (loaded with Coil). */
     fun thumbnailPreview(url: String)
 
