@@ -2,6 +2,7 @@ package app.rocat.crash
 
 import android.content.Context
 import android.os.Build
+import app.rocat.core.common.log.LogRedactor
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -23,7 +24,7 @@ object CrashLogStore {
 
     fun saveCrash(context: Context, throwable: Throwable): File {
         val file = File(crashLogDir(context), "$FILE_PREFIX${timestamp()}$FILE_EXT")
-        file.writeText(buildReport(throwable))
+        file.writeText(LogRedactor.redact(buildReport(throwable)))
         return file
     }
 

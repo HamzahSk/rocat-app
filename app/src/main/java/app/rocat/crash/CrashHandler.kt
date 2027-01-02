@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Intent
 import android.os.Process
 import android.util.Log
+import app.rocat.core.common.log.AppLog
+import app.rocat.core.common.log.LogRedactor
 import app.rocat.ui.crash.CrashActivity
 
 /**
@@ -22,12 +24,15 @@ class CrashHandler(private val app: Application) : Thread.UncaughtExceptionHandl
 
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
         try {
+            // Also land in the shared error log (Settings > Lihat Log),
+            // redacted; the dedicated crash file below stays as before.
+            AppLog.e(TAG, "Uncaught exception on thread ${thread.name}", throwable)
             val logFile = CrashLogStore.saveCrash(app, throwable)
             Log.e(TAG, "Uncaught exception captured, log: ${logFile.absolutePath}", throwable)
 
             val intent = Intent(app, CrashActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                putExtra(CrashActivity.EXTRA_STACK_TRACE, throwable.stackTraceToString())
+                putExtra(CrashActivity.EXTRA_STACK_TRACE, LogRedactor.redact(throwable.stackTraceToString()))
                 putExtra(CrashActivity.EXTRA_LOG_PATH, logFile.absolutePath)
             }
             app.startActivity(intent)

@@ -1,5 +1,6 @@
 package app.rocat.scripting.api.network
 
+import app.rocat.core.common.log.AppLog
 import app.rocat.scripting.api.DomainNotAllowedException
 import app.rocat.scripting.api.DomainPolicy
 import app.rocat.scripting.api.FetchResult
@@ -54,7 +55,7 @@ suspend fun OkHttpClient.scriptFetch(
     allowedDomains: List<String> = emptyList(),
 ): FetchResult {
     DomainPolicy.checkUrl(allowedDomains, url, action = "fetch")
-    return try {
+    val result = try {
         if (allowedDomains.isEmpty()) {
             executeOnce(this, buildScriptRequest(url, method, headers, body, bodyMime, cookieJar))
         } else {
@@ -63,6 +64,12 @@ suspend fun OkHttpClient.scriptFetch(
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: DomainNotAllowedException) {
+        // Host only in the log: the full URL may carry tokens in its query.
+        AppLog.w(
+            "ScriptFetch",
+            "fetch ditolak domain policy host=${url.toHttpUrlOrNull()?.host ?: "?"} " +
+                "method=${method.uppercase()}",
+        )
         throw e
     } catch (e: Exception) {
         FetchResult(
@@ -72,6 +79,17 @@ suspend fun OkHttpClient.scriptFetch(
             error = e.message ?: e.javaClass.simpleName,
         )
     }
+    if (result.status == 0 || result.status >= 400) {
+        // Provider/network failures land in the error log with host +
+        // status only (never the full URL, headers, or body).
+        AppLog.w(
+            "ScriptFetch",
+            "fetch gagal host=${url.toHttpUrlOrNull()?.host ?: "?"} " +
+                "method=${method.uppercase()} status=${result.status}" +
+                (result.error?.let { " error=${it.replace(url, "<url>")}" } ?: ""),
+        )
+    }
+    return result
 }
 
 private suspend fun executeOnce(client: OkHttpClient, request: Request): FetchResult {
