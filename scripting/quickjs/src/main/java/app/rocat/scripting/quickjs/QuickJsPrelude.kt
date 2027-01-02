@@ -460,7 +460,15 @@ internal const val QUICKJS_PRELUDE_JS: String = """
     if (config.hasUi) {
         globalThis.RoCatUI = {
             addInput: function (id, hint) { uiCall("addInput", { id: strArg(id), hint: strArg(hint) }); },
-            addButton: function (label, fn) { uiCall("addButton", { label: strArg(label), functionName: strArg(fn) }); },
+            addButton: function (label, fn, options) {
+                // options: { variant, icon, width } or a variant string shorthand.
+                var o = typeof options === "string" ? { variant: options }
+                    : (options && typeof options === "object" ? options : {});
+                uiCall("addButton", {
+                    label: strArg(label), functionName: strArg(fn),
+                    variant: strArg(o.variant), icon: strArg(o.icon), width: strArg(o.width)
+                });
+            },
             thumbnailPreview: function (url) { uiCall("thumbnailPreview", { url: strArg(url) }); },
             videoPreview: function (url) { uiCall("videoPreview", { url: strArg(url) }); },
             addImage: function (url, title, allowDownload, headers, seamless) {

@@ -259,13 +259,31 @@ Jika skrip memanggil `addInput` berulang untuk `id` sama, nilai input lama **dip
 dan hanya hint yang disegarkan. Saat tombol ditekan, semua input yang **tidak kosong**
 dikumpulkan menjadi satu objek `{ id: value }`.
 
-#### `RoCatUI.addButton(label, functionName)`
+#### `RoCatUI.addButton(label, functionName, options?)`
 Menambahkan tombol. Saat ditekan, aplikasi memanggil fungsi bernama `functionName`
 dan meneruskan semua input sebagai **satu argumen objek**.
 
+`options` opsional mengatur gaya tombol (juga bisa string variant saja, mis.
+`RoCatUI.addButton("Hapus", "onDelete", "destructive")`):
+
+| Field | Nilai | Default | Deskripsi |
+|-------|-------|---------|-----------|
+| `variant` | `primary` \| `tonal` \| `secondary` \| `outlined` \| `text` \| `destructive` \| `destructive-outlined` | `primary` | Hierarki aksi: `primary` = aksi utama (filled), `tonal` = aksi sekunder, `outlined`/`secondary` = garis tepi, `text` = aksi senyap, `destructive` = merah filled (tidak bisa dibatalkan), `destructive-outlined` = merah garis tepi (berbahaya tapi bisa dibalik, mis. logout). |
+| `icon` | `add` \| `login` \| `logout` \| `play` \| `refresh` \| `swap` \| `share` \| `settings` \| `search` \| `download` \| `back` \| `delete` \| `check` \| `edit` \| `home` \| `info` \| `warning` \| `close` \| `task` \| `send` \| `key` \| `account` | — (tanpa ikon) | Ikon Material vektor di kiri label. Nama di luar daftar diabaikan (tanpa ikon). |
+| `width` | `auto` \| `full` \| `half` | `auto` | `auto` = selebar label (perilaku lama, kini rata kiri), `full` = selebar layar, `half` = setengah layar — dua tombol `half` berurutan tampil sebaris. |
+
+Nilai `variant`/`icon`/`width` yang tidak dikenal tidak error: jatuh ke default
+(`primary` / tanpa ikon / `auto`). Skrip lama tanpa `options` tetap tampil seperti
+sebelumnya (tombol `primary` selebar label), hanya rata kiri bukan rata kanan.
+Di dalam layout `row`/`grid`, tombol selalu mengisi selnya (`width` diabaikan).
+
 ```javascript
 RoCatUI.addInput("video_url", "Tempel URL video...");
-RoCatUI.addButton("Ekstrak", "onExtract");
+RoCatUI.addButton("Ekstrak", "onExtract", { variant: "primary", icon: "play", width: "full" });
+RoCatUI.addButton("Login", "onLogin", { variant: "tonal", icon: "login", width: "half" });
+RoCatUI.addButton("Ganti Akun", "onSwitch", { variant: "tonal", icon: "swap", width: "half" });
+RoCatUI.addButton("Logout", "onLogout", { variant: "destructive-outlined", icon: "logout", width: "half" });
+RoCatUI.addButton("Muat Ulang", "onLaunch", { variant: "text", icon: "refresh", width: "full" });
 
 // definisi handler → menerima objek input
 function onExtract(inputs) {
@@ -469,7 +487,7 @@ kunci `type` (+ field sesuai tipe). Deskriptor yang salah/null diabaikan tanpa e
 |--------|-------------------|---------------------------|
 | `"clear"` / `"reset"` | — | `RoCatUI.clear()` |
 | `"input"` | `id`, `hint` | `RoCatUI.addInput(id, hint)` |
-| `"button"` | `label`, `fn` (alias `function`/`onClick`) | `RoCatUI.addButton(label, fn)` |
+| `"button"` | `label`, `fn` (alias `function`/`onClick`), `variant`, `icon`, `width` | `RoCatUI.addButton(label, fn, { variant, icon, width })` |
 | `"image"` | `url` (alias `src`), `title`, `download`, `headers` | `RoCatUI.addImage(url, title, download, headers)` |
 | `"video"` | `url`, `title`, `hls`, `download`, `headers` | `RoCatUI.addVideo(url, title, hls, download, headers)` |
 | `"audio"` | `url`, `title`, `download`, `headers` | `RoCatUI.addAudio(url, title, download, headers)` |

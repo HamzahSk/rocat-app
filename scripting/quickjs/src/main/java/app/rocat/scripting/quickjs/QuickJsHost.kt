@@ -262,7 +262,10 @@ internal class QuickJsHost(
         return try {
             when (method) {
                 "addInput" -> ui.addInput(p.str("id"), p.str("hint"))
-                "addButton" -> ui.addButton(p.str("label"), p.str("functionName"))
+                "addButton" -> ui.addButton(
+                    p.str("label"), p.str("functionName"),
+                    p.str("variant"), p.str("icon"), p.str("width"),
+                )
                 "thumbnailPreview" -> ui.thumbnailPreview(p.str("url"))
                 "videoPreview" -> ui.videoPreview(p.str("url"))
                 "addImage" -> ui.addImage(

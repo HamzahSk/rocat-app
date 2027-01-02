@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -386,7 +387,9 @@ fun BrowserScreen(
     val pullRefreshState = rememberPullToRefreshState()
     val isSecure = Uri.parse(state.currentUrl).scheme == "https"
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // Status-bar inset exactly once (nav Scaffold no longer adds it; this
+    // screen has no TopAppBar to apply it).
+    Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
             BrowserTabStrip(
                 tabs = state.tabs,

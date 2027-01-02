@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -163,6 +165,13 @@ private fun RoCatAppNav(initialUrl: String? = null) {
     BackHandler(enabled = backStack.size > 1) { goBack() }
 
     Scaffold(
+        // No system-bar insets here: every destination either has its own
+        // TopAppBar (which applies the status-bar inset itself) or pads for
+        // the status bar explicitly (Home/Browser). Adding the inset at this
+        // level too doubled it — a status-bar-height empty gap above every
+        // header. The bottom bar still reports its full height (incl. the
+        // navigation-bar inset) as bottom content padding.
+        contentWindowInsets = WindowInsets(0.dp, 0.dp, 0.dp, 0.dp),
         bottomBar = {
             if (current is Screen.Home || current is Screen.Scripts || current is Screen.Browser || current is Screen.Downloads || current is Screen.Settings) {
                 NavigationBar(tonalElevation = androidx.compose.ui.unit.Dp.Hairline) {
