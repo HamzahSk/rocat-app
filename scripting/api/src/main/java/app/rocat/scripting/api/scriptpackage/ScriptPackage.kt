@@ -90,7 +90,7 @@ data class ScriptPackage(
  *   "icon": "icon.png",               // optional: bundled image or http(s) URL
  *   "category": "AI",                 // optional
  *   "engine": "quickjs",              // optional; packages always run QuickJS
- *   "matches": ["https://manus.im/*"],// optional
+ *   "matches": ["https://manus.im/…"],// optional
  *   "permissions": {
  *     "domains": ["manus.im"],        // optional; empty/absent = unrestricted
  *     "browser": true,                // optional, recorded only
