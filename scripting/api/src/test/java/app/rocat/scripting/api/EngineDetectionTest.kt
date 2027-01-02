@@ -1,5 +1,6 @@
 package app.rocat.scripting.api
 
+import app.rocat.scripting.api.model.Script
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,5 +78,26 @@ class EngineDetectionTest {
             }
         """.trimIndent()
         assertEquals(ScriptEngineKind.LEGACY, EngineDetection.detect(source))
+    }
+
+    @Test
+    fun `packages always route to quickjs even with rhino tag or legacy syntax`() {
+        val pkg = Script(
+            id = "pkg",
+            name = "Pkg",
+            source = "// @engine rhino\nfunction onLaunch() {}",
+            files = mapOf(
+                "manifest.json" to "{}",
+                "main.js" to "// @engine rhino\nfunction onLaunch() {}",
+            ),
+        )
+        assertEquals(ScriptEngineKind.MODERN, EngineDetection.detect(pkg))
+
+        val single = Script(
+            id = "single",
+            name = "Single",
+            source = "// @engine rhino\nfunction onLaunch() {}",
+        )
+        assertEquals(ScriptEngineKind.LEGACY, EngineDetection.detect(single))
     }
 }

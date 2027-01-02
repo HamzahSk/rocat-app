@@ -1,6 +1,7 @@
 package app.rocat.domain.script
 
 import app.rocat.scripting.api.model.Script
+import app.rocat.scripting.api.scriptpackage.ScriptPackageParser
 import java.security.MessageDigest
 
 /**
@@ -29,6 +30,26 @@ class ImportScript(private val repository: ScriptRepository) {
             source = source,
             matches = metadata.matches,
             enabled = true,
+            updatedAt = System.currentTimeMillis(),
+        )
+        repository.upsertScript(script)
+        return script
+    }
+
+    /**
+     * Imports (or updates) a ZIP script package from its raw bytes. The
+     * manifest id is the identity: re-importing a newer version of the same
+     * package replaces its files wholesale while the enabled state — and the
+     * per-id settings/storage kept outside the script store — survive.
+     *
+     * @throws app.rocat.scripting.api.scriptpackage.ScriptPackageException
+     *   with the exact validation violation.
+     */
+    suspend fun awaitPackage(bytes: ByteArray): Script {
+        val pkg = ScriptPackageParser.parse(bytes)
+        val existing = repository.getScriptById(pkg.id)
+        val script = pkg.toScript(
+            enabled = existing?.enabled ?: true,
             updatedAt = System.currentTimeMillis(),
         )
         repository.upsertScript(script)

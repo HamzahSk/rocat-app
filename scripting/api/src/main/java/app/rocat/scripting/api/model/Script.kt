@@ -5,6 +5,12 @@ import kotlinx.serialization.Serializable
 /**
  * A user-supplied custom script, conceptually similar to a Tampermonkey userscript
  * or a mihon extension descriptor.
+ *
+ * A script is either a single `.js` file ([files] empty, the historical shape) or a
+ * ZIP script package ([files] non-empty): [files] then holds the package's text
+ * files keyed by POSIX relative path (`manifest.json`, `lib/util.js`, ...),
+ * [source] is the content of the entry file at [entryPath], and [allowedDomains]
+ * carries the manifest's domain permissions. Packages always run on QuickJS.
  */
 @Serializable
 data class Script(
@@ -14,11 +20,11 @@ data class Script(
     val description: String = "",
     /** Script author from the userscript metadata block. */
     val author: String = "",
-    /** Icon URL from the userscript metadata block. */
+    /** Icon URL from the userscript metadata block, or a `data:` URI for packages. */
     val icon: String = "",
     /** Grouping label from `@category`/`@group`; blank scripts fall into "Others". */
     val category: String = "",
-    /** The JavaScript source code. */
+    /** The JavaScript source code. For a package this is the entry file's content. */
     val source: String,
     /** URL patterns (or host allow-list) this script is allowed to run against. */
     @Serializable(with = StringListSerializer::class)
@@ -27,4 +33,21 @@ data class Script(
     val enabled: Boolean = true,
     /** Epoch millis of the last install/update. */
     val updatedAt: Long = 0L,
-)
+    /**
+     * Package text files keyed by POSIX relative path; empty for single-file
+     * scripts. A non-empty map is what makes this script a ZIP package.
+     */
+    val files: Map<String, String> = emptyMap(),
+    /**
+     * Manifest domain permissions for packages. Empty means unrestricted
+     * (single-file scripts and packages that declare no domains). Non-empty:
+     * `fetch`/`fetchAsync` and page `open`/`goto` may only reach hosts that
+     * equal an entry or are subdomains of it (`*.x.com` = subdomains only).
+     */
+    val allowedDomains: List<String> = emptyList(),
+    /** Entry file path inside [files] for packages; `main.js` by default. */
+    val entryPath: String = "main.js",
+) {
+    /** True when this script is a ZIP package rather than a single `.js` file. */
+    val isPackage: Boolean get() = files.isNotEmpty()
+}

@@ -151,8 +151,24 @@ private fun MetadataCard(script: Script, onToggle: (Boolean) -> Unit) {
             Spacer(Modifier.height(12.dp))
             DetailRow(stringResource(StringKey.description), script.description.ifBlank { "—" })
             DetailRow(stringResource(StringKey.author), script.author.ifBlank { "—" })
-            if (script.icon.isNotBlank()) DetailRow(stringResource(StringKey.icon), script.icon)
+            if (script.icon.isNotBlank()) {
+                // Package icons are inlined data: URIs; never dump them as text.
+                val iconLabel = if (script.icon.startsWith("data:")) {
+                    "Embedded package icon"
+                } else {
+                    script.icon
+                }
+                DetailRow(stringResource(StringKey.icon), iconLabel)
+            }
             DetailRow(stringResource(StringKey.id), script.id)
+            if (script.isPackage) {
+                DetailRow("Type", "ZIP package (${script.files.size} files)")
+                DetailRow("Entry", script.entryPath)
+                DetailRow(
+                    "Allowed domains",
+                    script.allowedDomains.ifEmpty { listOf("Unrestricted") }.joinToString(", "),
+                )
+            }
         }
     }
 }

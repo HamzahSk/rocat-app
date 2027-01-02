@@ -8,6 +8,7 @@ import app.rocat.scripting.api.ScriptEngine
 import app.rocat.scripting.api.ScriptEnvironment
 import app.rocat.scripting.api.ScriptResult
 import app.rocat.scripting.api.model.Script
+import app.rocat.scripting.api.scriptpackage.PackagePaths
 import app.rocat.scripting.api.typedSettingsJson
 import com.dokar.quickjs.ModuleContent
 import com.dokar.quickjs.ModuleImportType
@@ -76,7 +77,11 @@ class QuickJsScriptEngine(
             val argsJson = JsonArray(args.map { JsonPrimitive(it) }).toString()
             run(
                 script, environment,
-                epilogue = "\n;__rocatFinish(typeof main !== \"undefined\" ? main : null, $argsJson, \"execute\");",
+                // Entry handlers may be plain declarations (single-file style)
+                // or CommonJS exports (module.exports.main) in a package.
+                epilogue = "\n;__rocatFinish(typeof main !== \"undefined\" ? main : " +
+                    "(globalThis.module && globalThis.module.exports ? globalThis.module.exports.main : null), " +
+                    "$argsJson, \"execute\");",
                 asModule = isModule,
             )
         } else {
@@ -120,8 +125,11 @@ class QuickJsScriptEngine(
     private fun invokeEpilogue(functionName: String, argsJson: String, mode: String): String {
         val nameJson = JsonPrimitive(functionName).toString()
         return if (IDENTIFIER.matches(functionName)) {
-            // Same-scope reference so const/let arrow handlers are visible too.
-            "\n;__rocatInvokeFn(typeof $functionName !== \"undefined\" ? $functionName : null, $nameJson, $argsJson, \"$mode\");"
+            // Same-scope reference so const/let arrow handlers are visible too;
+            // package entries may instead export handlers via module.exports.
+            "\n;__rocatInvokeFn(typeof $functionName !== \"undefined\" ? $functionName : " +
+                "(globalThis.module && globalThis.module.exports ? globalThis.module.exports[$nameJson] : null), " +
+                "$nameJson, $argsJson, \"$mode\");"
         } else {
             "\n;__rocatInvokeFn(globalThis[$nameJson], $nameJson, $argsJson, \"$mode\");"
         }
@@ -133,11 +141,11 @@ class QuickJsScriptEngine(
         epilogue: String?,
         asModule: Boolean,
     ): ScriptResult = withContext(Dispatchers.Default) {
-        val host = QuickJsHost(client, environment)
+        val host = QuickJsHost(client, environment, script.files, script.allowedDomains)
         val failedModule = AtomicReference<String?>(null)
         val interruptedByWatchdog = AtomicBoolean(false)
         val quickJs = try {
-            QuickJs.create(Dispatchers.Default, builtinModuleLoader(failedModule))
+            QuickJs.create(Dispatchers.Default, packageModuleLoader(script, failedModule))
         } catch (e: Throwable) {
             return@withContext ScriptResult.Failure(
                 "QuickJS engine unavailable: ${e.message ?: e.javaClass.simpleName}",
@@ -145,7 +153,7 @@ class QuickJsScriptEngine(
         }
         try {
             if (memoryLimitBytes > 0) quickJs.memoryLimit = memoryLimitBytes
-            val configJson = installBindings(quickJs, host, environment)
+            val configJson = installBindings(quickJs, host, environment, script)
             coroutineScope {
                 val watchdog = launch(Dispatchers.Default) {
                     while (isActive) {
@@ -179,7 +187,11 @@ class QuickJsScriptEngine(
                         }
                         host.touch()
                         val code = if (epilogue != null) script.source + epilogue else script.source
-                        val raw = quickJs.evaluate<Any?>(code, script.name, asModule = asModule)
+                        // Packages evaluate under their entry path so relative
+                        // ES-module imports resolve against the entry's folder
+                        // (and stack traces name package files).
+                        val fileName = if (script.files.isNotEmpty()) script.entryPath else script.name
+                        val raw = quickJs.evaluate<Any?>(code, fileName, asModule = asModule)
                         val value = host.result.get() ?: rawValueToString(raw)
                         ScriptResult.Success(value)
                     }
@@ -201,13 +213,9 @@ class QuickJsScriptEngine(
                 ScriptResult.Failure("JS error: ${formatJsError(e)}")
             }
         } catch (e: QuickJsException) {
-            val module = failedModule.get()
-            if (module != null) {
-                ScriptResult.Failure(
-                    "Module '$module' is not available in RoCat yet. Importable builtins: " +
-                        BUILTIN_MODULES.keys.joinToString(", ") +
-                        ". Relative file modules arrive with ZIP script packages.",
-                )
+            val moduleError = failedModule.get()
+            if (moduleError != null) {
+                ScriptResult.Failure(moduleError)
             } else {
                 ScriptResult.Failure("JS error: ${formatJsError(e)}")
             }
@@ -231,11 +239,14 @@ class QuickJsScriptEngine(
         quickJs: QuickJs,
         host: QuickJsHost,
         environment: ScriptEnvironment,
+        script: Script,
     ): String {
         val configJson = buildJsonObject {
             put("hasUi", environment.ui != null)
             put("hasBrowser", environment.browser != null)
             put("hasSettings", environment.settings != null)
+            put("hasPackage", script.files.isNotEmpty())
+            put("entryPath", script.entryPath)
             environment.settings?.let { put("settingsJson", typedSettingsJson(it)) }
         }.toString()
         quickJs.function("__rocatHost") { args ->
@@ -319,19 +330,78 @@ internal val BUILTIN_MODULES: Map<String, List<String>> = mapOf(
 )
 
 /**
- * ModuleLoader serving only the builtin shims (as thin re-export modules over
- * the prelude `require`). Anything else fails the load and is recorded in
- * [failedModule] so the engine can report a clear, actionable error. This is
- * the seam ZIP script packages will extend with relative file modules.
+ * ModuleLoader for ES-module scripts. Bare specifiers resolve to the builtin
+ * shims (thin re-export modules over the prelude `require`); relative
+ * specifiers (`./lib/x.js`, `../data.json`) resolve inside the ZIP package's
+ * [Script.files] against the importing module's folder, with the same
+ * candidate order as `require` (exact, `.js`, `.mjs`, `.json`, `/index.js`).
+ * `with { type: "json" }` / `{ type: "text" }` map to the matching
+ * [ModuleContent]; a `.json` file imported without the attribute is served as
+ * a default-export module, and text-like files (`.txt`, `.md`, `.html`,
+ * `.css`, `.svg`) default-export their content string.
+ *
+ * Every failure records a specific, actionable message in [failedModule] so
+ * the engine can surface it instead of QuickJS's generic load error.
  */
-internal fun builtinModuleLoader(failedModule: AtomicReference<String?>): ModuleLoader =
-    moduleLoader {
-        normalize { _, requestedName -> requestedName.removePrefix("node:") }
-        load { name, type ->
-            val key = name.removePrefix("node:")
-            val named = BUILTIN_MODULES[key]
-            if (type != ModuleImportType.Js || named == null) {
-                failedModule.set(name)
+internal fun packageModuleLoader(
+    script: Script,
+    failedModule: AtomicReference<String?>,
+): ModuleLoader = moduleLoader {
+    normalize { baseName, requestedName ->
+        val key = requestedName.removePrefix("node:")
+        when {
+            key in BUILTIN_MODULES -> key
+            isRelativeSpecifier(requestedName) -> {
+                if (script.files.isEmpty()) {
+                    failedModule.set(
+                        "Module '$requestedName': relative file modules need a ZIP script " +
+                            "package; this script was imported as a single file",
+                    )
+                    requestedName
+                } else {
+                    val baseDir = PackagePaths.dirname(baseName)
+                    val resolved = PackagePaths.resolveModule(script.files, baseDir, requestedName)
+                    if (resolved != null) {
+                        resolved
+                    } else {
+                        val joined = PackagePaths.resolveRelative(baseDir, requestedName)
+                        failedModule.set(
+                            if (joined == null) {
+                                "Module '$requestedName' imported from '$baseName' escapes " +
+                                    "the script package"
+                            } else {
+                                "Module '$requestedName' not found in script package " +
+                                    "(imported from '$baseName'; tried " +
+                                    PackagePaths.moduleCandidates(joined).joinToString(", ") + ")"
+                            },
+                        )
+                        joined ?: requestedName
+                    }
+                }
+            }
+            requestedName.startsWith("/") -> {
+                failedModule.set(
+                    "Module '$requestedName': absolute paths are not allowed; " +
+                        "use a relative path inside the package",
+                )
+                requestedName
+            }
+            else -> {
+                failedModule.set(
+                    "Module '$requestedName' is not available in RoCat yet. " +
+                        "Importable builtins: " + BUILTIN_MODULES.keys.joinToString(", ") +
+                        ". Relative file modules arrive with ZIP script packages.",
+                )
+                requestedName
+            }
+        }
+    }
+    load { name, type ->
+        val key = name.removePrefix("node:")
+        val named = BUILTIN_MODULES[key]
+        if (named != null) {
+            if (type != ModuleImportType.Js) {
+                failedModule.set("Module '$name' is a builtin shim and only supports JS imports")
                 null
             } else {
                 val exports = named.joinToString("\n") { "export const $it = __m.$it;" }
@@ -340,6 +410,52 @@ internal fun builtinModuleLoader(failedModule: AtomicReference<String?>): Module
                         "export default __m;\n" + exports,
                 )
             }
+        } else {
+            val content = script.files[name]
+            if (content == null) {
+                if (failedModule.get() == null) {
+                    failedModule.set("Module '$name' not found in script package")
+                }
+                null
+            } else {
+                when (type) {
+                    ModuleImportType.Json -> ModuleContent.Json(content)
+                    ModuleImportType.Text -> ModuleContent.Text(content)
+                    ModuleImportType.Bytes ->
+                        ModuleContent.Bytes(content.toByteArray(Charsets.UTF_8))
+                    ModuleImportType.Js -> when {
+                        name.endsWith(".json", ignoreCase = true) ->
+                            jsonModuleSource(name, content, failedModule)
+                        name.endsWith(".js", ignoreCase = true) ||
+                            name.endsWith(".mjs", ignoreCase = true) ->
+                            ModuleContent.Source(content)
+                        else -> ModuleContent.Source(
+                            "export default " + JsonPrimitive(content) + ";",
+                        )
+                    }
+                }
+            }
         }
-        onLoadFailed { name, _ -> failedModule.set(name) }
     }
+    onLoadFailed { name, _ ->
+        if (failedModule.get() == null) {
+            failedModule.set("Module '$name' could not be loaded from the script package")
+        }
+    }
+}
+
+private fun isRelativeSpecifier(name: String): Boolean =
+    name == "." || name == ".." || name.startsWith("./") || name.startsWith("../")
+
+/** `.json` imported without `with { type: "json" }`: default-export the value. */
+private fun jsonModuleSource(
+    name: String,
+    content: String,
+    failedModule: AtomicReference<String?>,
+): ModuleContent? = try {
+    kotlinx.serialization.json.Json.parseToJsonElement(content)
+    ModuleContent.Source("export default " + content.trim() + ";")
+} catch (e: Exception) {
+    failedModule.set("Module '$name' contains invalid JSON: ${e.message ?: e.javaClass.simpleName}")
+    null
+}
