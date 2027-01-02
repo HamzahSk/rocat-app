@@ -175,7 +175,12 @@ private fun buildScriptRequest(
     val builder = Request.Builder().url(url)
     val headerBuilder = Headers.Builder()
     mergeJarCookies(url, headers, cookieJar).forEach { (key, value) ->
-        if (key.isNotBlank() && value.isNotBlank()) headerBuilder.add(key, value)
+        // Empty values are preserved on purpose: some APIs key behavior off
+        // a header's mere presence (Livewire's `X-Livewire:`), and dropping
+        // a blank value silently changed the request's meaning — the
+        // server answered a full HTML page instead of JSON (2027-01-02).
+        // Only a blank header *name* is meaningless and skipped.
+        if (key.isNotBlank()) headerBuilder.add(key, value)
     }
     builder.headers(headerBuilder.build())
 

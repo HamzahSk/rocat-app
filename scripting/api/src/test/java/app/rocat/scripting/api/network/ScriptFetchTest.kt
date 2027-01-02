@@ -182,6 +182,32 @@ class ScriptFetchTest {
     }
 
     @Test
+    fun `empty header values are preserved, only blank names dropped`() = runBlocking {
+        // Regression 2027-01-02: Livewire keys off the mere presence of
+        // `X-Livewire:`; dropping its empty value made temp-mail.id answer
+        // a full HTML page (HTTP 200) instead of JSON components on-device.
+        val captured = mutableListOf<Request>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                captured += chain.request()
+                fakeResponse(chain.request())
+            }
+            .build()
+
+        client.scriptFetch(
+            "https://example.com/livewire/update",
+            method = "POST",
+            headers = mapOf("X-Livewire" to "", "X-Csrf-Token" to "tok", "" to "ignored"),
+            body = "{}",
+        )
+
+        val request = captured.single()
+        assertEquals("", request.header("X-Livewire"))
+        assertEquals("tok", request.header("X-Csrf-Token"))
+        assertFalse(request.headers.names().any { it.isBlank() })
+    }
+
+    @Test
     fun `network failure surfaces as status 0 with error, never throws`() = runBlocking {
         val client = OkHttpClient.Builder()
             .addInterceptor { throw IOException("connection reset") }
