@@ -73,7 +73,7 @@ class QuickJsScriptEngine(
     ): ScriptResult {
         val isModule = EngineDetection.isModule(script.source)
         val hasMain = MAIN_DECLARATION.containsMatchIn(script.source)
-        return if (isModule || hasMain) {
+        return if (isModule || hasMain || script.isPackage) {
             val argsJson = JsonArray(args.map { JsonPrimitive(it) }).toString()
             run(
                 script, environment,

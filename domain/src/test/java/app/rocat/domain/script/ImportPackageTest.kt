@@ -37,8 +37,8 @@ class ImportPackageTest {
         ZipOutputStream(out).use { zip ->
             zip.putNextEntry(ZipEntry("manifest.json"))
             zip.write(
-                """{"id":"manus-ai","name":"Manus AI","version":"$version",""" +
-                    """"permissions":{"domains":["manus.im"]}}""".toByteArray(),
+                ("""{"id":"manus-ai","name":"Manus AI","version":"$version",""" +
+                    """"permissions":{"domains":["manus.im"]}}""").toByteArray(),
             )
             zip.closeEntry()
             zip.putNextEntry(ZipEntry("main.js"))

@@ -314,7 +314,7 @@ class QuickJsPackageTest {
                     }
                 """.trimIndent(),
             ),
-            allowedDomains = listOf("127.0.0.1"),
+            allowedDomains = listOf("localhost", "127.0.0.1"),
         )
         val value = successValue(engine.execute(script, environment))
         val lines = value.lines()
