@@ -59,6 +59,14 @@ jobs:
           node scripts/build-manus-zip.mjs
           sha256sum -c /tmp/manus-zip.sha
 
+      # Paket ML Stalker: pola sama (tes Node offline + zip rebuild).
+      - name: Test ML Stalker package + verify zip
+        run: |
+          node --test "scripts/ml-stalker/test/*.test.js"
+          sha256sum scripts/ml-stalker.zip > /tmp/ml-stalker-zip.sha
+          node scripts/build-ml-stalker-zip.mjs
+          sha256sum -c /tmp/ml-stalker-zip.sha
+
       - name: Upload unit test reports
         if: failure()
         uses: actions/upload-artifact@v4
@@ -101,3 +109,4 @@ jobs:
           path: |
             app/build/outputs/apk/release/app-arm64-v8a-release.apk
             scripts/manus-ai.zip
+            scripts/ml-stalker.zip
