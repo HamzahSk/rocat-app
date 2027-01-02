@@ -44,5 +44,7 @@ dependencies {
     implementation(libs.bundles.serialization)
 
     testImplementation(libs.junit)
+    // Jar polos zstd-jni (native desktop) untuk unit test JVM; runtime Android memakai varian @aar.
+    testImplementation(libs.zstd.jni)
     testImplementation(libs.okhttp.mockwebserver)
 }
