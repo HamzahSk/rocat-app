@@ -15,7 +15,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class QuickJsPackageTest {
 
@@ -45,6 +49,8 @@ class QuickJsPackageTest {
         files: Map<String, String>,
         entryPath: String = "main.js",
         allowedDomains: List<String> = emptyList(),
+        tcpAllowed: Boolean = false,
+        tcpHosts: List<String> = emptyList(),
     ): Script = Script(
         id = "test-pkg",
         name = "Test Pkg",
@@ -52,7 +58,54 @@ class QuickJsPackageTest {
         files = files,
         allowedDomains = allowedDomains,
         entryPath = entryPath,
+        tcpAllowed = tcpAllowed,
+        tcpHosts = tcpHosts,
     )
+
+    /** Loopback echo server; returns its port. Stays up until [closeEchoServer]. */
+    private var echoServer: ServerSocket? = null
+
+    private fun startEchoServer(): Int {
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        echoServer = server
+        thread(isDaemon = true, name = "quickjs-test-echo") {
+            try {
+                while (true) {
+                    val socket = server.accept()
+                    thread(isDaemon = true) {
+                        try {
+                            val input = socket.getInputStream()
+                            val output = socket.getOutputStream()
+                            val buffer = ByteArray(4096)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                output.flush()
+                            }
+                        } catch (_: IOException) {
+                        } finally {
+                            try {
+                                socket.close()
+                            } catch (_: IOException) {
+                            }
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // Server closed by the test.
+            }
+        }
+        return server.localPort
+    }
+
+    private fun closeEchoServer() {
+        try {
+            echoServer?.close()
+        } catch (_: IOException) {
+        }
+        echoServer = null
+    }
 
     private fun successValue(result: ScriptResult): String {
         assertTrue("expected Success, got $result", result is ScriptResult.Success)
@@ -370,6 +423,187 @@ class QuickJsPackageTest {
             mapOf("main.js" to "function main() { return fetch(\"$url\").text(); }"),
         )
         assertEquals("bebas", successValue(engine.execute(script, environment)))
+    }
+
+    @Test
+    fun `rocat tcp and zlib plus net and zlib shims`() = runBlocking {
+        val port = startEchoServer()
+        try {
+            val script = pkg(
+                mapOf(
+                    "main.js" to """
+                        async function main() {
+                            const out = [];
+                            // RoCat.tcp contract: base64 write/read, EOF-free echo.
+                            const sock = await RoCat.tcp.connect("127.0.0.1", $port, { timeoutMs: 3000 });
+                            out.push("open:" + sock.isOpen());
+                            await sock.write(Buffer.from("hello").toString("base64"));
+                            const chunk = await sock.read({ timeoutMs: 3000, maxBytes: 2 });
+                            out.push("chunk:" + Buffer.from(chunk, "base64").toString());
+                            const rest = await sock.read({ timeoutMs: 3000 });
+                            out.push("rest:" + Buffer.from(rest, "base64").toString());
+                            try {
+                                await sock.read({ timeoutMs: 120 });
+                                out.push("timeout:none");
+                            } catch (e) {
+                                out.push("timeout:" + (e.message.indexOf("timed out") >= 0));
+                            }
+                            sock.close();
+                            out.push("closed:" + !sock.isOpen());
+
+                            // RoCat.zlib + require("zlib") roundtrips.
+                            const data = Buffer.from("zlib-data-".repeat(40));
+                            const zc = RoCat.zlib.zstdCompress(data.toString("base64"));
+                            out.push("zstd:" + (Buffer.from(RoCat.zlib.zstdDecompress(zc), "base64").equals(data)));
+                            const dc = RoCat.zlib.deflate(data.toString("base64"));
+                            out.push("deflate:" + (Buffer.from(RoCat.zlib.inflate(dc), "base64").equals(data)));
+                            const zlib = require("node:zlib");
+                            out.push("shim-zstd:" + zlib.zstdDecompressSync(zlib.zstdCompressSync(data)).equals(data));
+                            out.push("shim-inflate:" + zlib.inflateSync(zlib.deflateSync(data)).equals(data));
+                            try {
+                                zlib.inflateSync(Buffer.from(dc, "base64"), { maxOutputLength: 8 });
+                                out.push("cap:none");
+                            } catch (e) {
+                                out.push("cap:" + (e.message.indexOf("maxOutputLength") >= 0));
+                            }
+                            try {
+                                RoCat.zlib.inflate(Buffer.from("garbage!!").toString("base64"));
+                                out.push("corrupt:none");
+                            } catch (e) {
+                                out.push("corrupt:threw");
+                            }
+
+                            // require("net"): events, Buffer data, end/close.
+                            const net = require("net");
+                            const netResult = await new Promise((resolve) => {
+                                const events = [];
+                                let received = "";
+                                const client = net.connect({ host: "127.0.0.1", port: $port }, () => {
+                                    events.push("connect");
+                                    client.write("ping");
+                                    client.setNoDelay(true);
+                                });
+                                client.on("data", (d) => {
+                                    events.push("data:" + Buffer.isBuffer(d));
+                                    received += d.toString();
+                                    if (received === "ping") client.end();
+                                });
+                                client.on("end", () => events.push("end"));
+                                client.on("error", (e) => events.push("error:" + e.message));
+                                client.on("close", (hadError) => {
+                                    events.push("close:" + hadError);
+                                    resolve(events.join(","));
+                                });
+                            });
+                            out.push("net:" + netResult);
+                            return out.join("|");
+                        }
+                    """.trimIndent(),
+                ),
+                tcpAllowed = true,
+            )
+            assertEquals(
+                "open:true|chunk:he|rest:llo|timeout:true|closed:true|" +
+                    "zstd:true|deflate:true|shim-zstd:true|shim-inflate:true|" +
+                    "cap:true|corrupt:threw|net:connect,data:true,end,close:false",
+                successValue(engine.execute(script, environment)),
+            )
+        } finally {
+            closeEchoServer()
+        }
+    }
+
+    @Test
+    fun `esm imports of net and zlib builtins`() = runBlocking {
+        val port = startEchoServer()
+        try {
+            val script = pkg(
+                mapOf(
+                    "main.js" to """
+                        import net from "node:net";
+                        import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+                        async function main() {
+                            const data = Buffer.from("esm-zlib");
+                            const roundtrip = zstdDecompressSync(zstdCompressSync(data)).equals(data);
+                            const echoed = await new Promise((resolve, reject) => {
+                                const client = net.connect($port, "127.0.0.1", () => {
+                                    client.write("esm");
+                                });
+                                client.on("data", (d) => {
+                                    client.destroy();
+                                    resolve(d.toString());
+                                });
+                                client.on("error", reject);
+                            });
+                            return roundtrip + "|" + echoed;
+                        }
+                    """.trimIndent(),
+                ),
+                tcpAllowed = true,
+            )
+            assertEquals("true|esm", successValue(engine.execute(script, environment)))
+        } finally {
+            closeEchoServer()
+        }
+    }
+
+    @Test
+    fun `tcp denied without permission and restricted by tcpHosts`() = runBlocking {
+        val port = startEchoServer()
+        try {
+            val source = """
+                async function main() {
+                    const out = [];
+                    try {
+                        await RoCat.tcp.connect("127.0.0.1", $port, { timeoutMs: 500 });
+                        out.push("rocat:allowed");
+                    } catch (e) {
+                        out.push("rocat:" + e.message);
+                    }
+                    const net = require("net");
+                    const netError = await new Promise((resolve) => {
+                        const client = net.connect({ host: "127.0.0.1", port: $port });
+                        client.on("error", (e) => resolve(e.message));
+                        client.on("connect", () => resolve("allowed"));
+                    });
+                    out.push("net:" + netError);
+                    return out.join("\n");
+                }
+            """.trimIndent()
+
+            // Package without permissions.tcp.
+            val denied = successValue(
+                engine.execute(pkg(mapOf("main.js" to source)), environment),
+            ).lines()
+            assertTrue(denied[0].contains("TCP permission denied"))
+            assertTrue(denied[0].contains("\"tcp\": true"))
+            assertTrue(denied[1].contains("TCP permission denied"))
+
+            // Single-file script (no manifest at all) is denied the same way.
+            val singleFile = Script(
+                id = "single",
+                name = "Single",
+                source = source,
+            )
+            val singleDenied = successValue(engine.execute(singleFile, environment)).lines()
+            assertTrue(singleDenied[0].contains("TCP permission denied"))
+
+            // tcp allowed but host outside permissions.tcpHosts.
+            val restricted = successValue(
+                engine.execute(
+                    pkg(
+                        mapOf("main.js" to source),
+                        tcpAllowed = true,
+                        tcpHosts = listOf("example.com"),
+                    ),
+                    environment,
+                ),
+            ).lines()
+            assertTrue(restricted[0].contains("permissions.tcpHosts"))
+            assertTrue(restricted[0].contains("example.com"))
+        } finally {
+            closeEchoServer()
+        }
     }
 
     private class FakeBrowser : ScriptBrowserBridge {

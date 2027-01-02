@@ -1,10 +1,14 @@
 package app.rocat.scripting.quickjs
 
+import app.rocat.core.common.log.AppLog
 import app.rocat.scripting.api.DomainPolicy
 import app.rocat.scripting.api.FetchResult
 import app.rocat.scripting.api.JsoupBridge
 import app.rocat.scripting.api.JsoupElement
 import app.rocat.scripting.api.ScriptEnvironment
+import app.rocat.scripting.api.ScriptZlib
+import app.rocat.scripting.api.network.ScriptTcpBridge
+import app.rocat.scripting.api.network.TcpAccess
 import app.rocat.scripting.api.network.scriptFetch
 import app.rocat.scripting.api.scriptpackage.PackagePaths
 import kotlinx.coroutines.CancellationException
@@ -56,7 +60,16 @@ internal class QuickJsHost(
     private val packageFiles: Map<String, String> = emptyMap(),
     /** Manifest `permissions.domains`; empty = unrestricted. */
     private val allowedDomains: List<String> = emptyList(),
+    /** Manifest `permissions.tcp`/`tcpHosts`; default denies all TCP. */
+    tcpAccess: TcpAccess = TcpAccess(),
 ) {
+    /**
+     * Raw TCP sockets of this run (`RoCat.tcp` / `net` shim). Each permitted
+     * connect attempt is recorded in the diagnostic log with host+port only.
+     */
+    private val tcpBridge = ScriptTcpBridge(tcpAccess) { host, port ->
+        AppLog.diagnostic("Tcp", mapOf("host" to host, "port" to port))
+    }
     val result = AtomicReference<String?>(null)
 
     /**
@@ -84,6 +97,15 @@ internal class QuickJsHost(
     fun cancelAllDelays() {
         delayJobs.values.forEach { it.cancel() }
         delayJobs.clear()
+    }
+
+    /**
+     * Closes every TCP socket of this run. The engine calls this when the
+     * run finishes or is cancelled; closing also unblocks reads/connects
+     * still parked on a socket.
+     */
+    fun closeAllSockets() {
+        tcpBridge.closeAll()
     }
 
     /** Synchronous binding entry point (`__rocatHost`). */
@@ -115,6 +137,27 @@ internal class QuickJsHost(
             val (op, payload) = parseRequest(requestJson)
             val value = when (op) {
                 "fetch" -> fetchValue(payload, suspendFetch(payload))
+                "tcp.connect" -> buildJsonObject {
+                    put(
+                        "id",
+                        tcpBridge.connect(
+                            payload.str("host"),
+                            payload.int("port"),
+                            payload.long("timeoutMs", 0),
+                        ),
+                    )
+                }
+                "tcp.write" -> {
+                    tcpBridge.write(payload.long("id", -1), payload.str("dataBase64"))
+                    JsonNull
+                }
+                // Returns a base64 chunk, or JsonNull on EOF; a read timeout
+                // throws and reaches JS as a rejected Promise (contract).
+                "tcp.read" -> tcpBridge.read(
+                    payload.long("id", -1),
+                    payload.long("timeoutMs", 0),
+                    payload.int("maxBytes"),
+                )?.let { JsonPrimitive(it) } ?: JsonNull
                 "delay" -> {
                     val ms = payload.long("ms", 0).coerceIn(0, MAX_DELAY_MS)
                     val id = payload.long("id", -1)
@@ -184,6 +227,8 @@ internal class QuickJsHost(
                 fetchValue(payload, fetched)
             }
             op == "package.read" -> packageRead(payload)
+            op.startsWith("tcp.") -> tcpSync(op.removePrefix("tcp."), payload)
+            op.startsWith("zlib.") -> zlib(op.removePrefix("zlib."), payload)
             op.startsWith("ui.") -> ui(op.removePrefix("ui."), payload)
             op.startsWith("dom.") -> dom(op.removePrefix("dom."), payload)
             op.startsWith("page.") -> page(op.removePrefix("page."), payload)
@@ -229,6 +274,35 @@ internal class QuickJsHost(
             put("path", normalized)
             put("content", content)
         }
+    }
+
+    /** Synchronous TCP ops; connect/write/read are async (see handleAsync). */
+    private fun tcpSync(method: String, p: JsonObject): JsonElement = when (method) {
+        "close" -> {
+            tcpBridge.close(p.long("id", -1))
+            JsonNull
+        }
+        "shutdown" -> {
+            tcpBridge.shutdownOutput(p.long("id", -1))
+            JsonNull
+        }
+        "isOpen" -> JsonPrimitive(tcpBridge.isOpen(p.long("id", -1)))
+        else -> error("Unknown tcp method: $method")
+    }
+
+    /** Synchronous compression; base64 in, base64 out, errors throw to JS. */
+    private fun zlib(method: String, p: JsonObject): JsonElement {
+        val data = p.str("dataBase64")
+        val maxOutputLength = p.int("maxOutputLength")
+        return JsonPrimitive(
+            when (method) {
+                "zstdCompress" -> ScriptZlib.zstdCompressBase64(data, maxOutputLength)
+                "zstdDecompress" -> ScriptZlib.zstdDecompressBase64(data, maxOutputLength)
+                "inflate" -> ScriptZlib.inflateBase64(data, maxOutputLength)
+                "deflate" -> ScriptZlib.deflateBase64(data, maxOutputLength)
+                else -> error("Unknown zlib method: $method")
+            },
+        )
     }
 
     private suspend fun suspendFetch(payload: JsonObject): FetchResult {

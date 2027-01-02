@@ -10,10 +10,12 @@ import app.rocat.scripting.api.JsoupBridge
 import app.rocat.scripting.api.JsoupElement
 import app.rocat.scripting.api.RO_CAT_BROWSER_WRAPPER_JS
 import app.rocat.scripting.api.RO_CAT_CORE_WRAPPER_JS
+import app.rocat.scripting.api.RO_CAT_NET_WRAPPER_JS
 import app.rocat.scripting.api.RO_CAT_SETTINGS_WRAPPER_JS
-import app.rocat.scripting.api.typedSettingsJson
+import app.rocat.scripting.api.ScriptZlib
 import app.rocat.scripting.api.model.Script
 import app.rocat.scripting.api.network.scriptFetch
+import app.rocat.scripting.api.typedSettingsJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -232,6 +234,12 @@ class RhinoScriptEngine(
         // there is no RoCatUI bridge (e.g. plain executions).
         cx.evaluateString(scope, RO_CAT_CORE_WRAPPER_JS, "RoCatCore.js", 1, null)
 
+        // RoCat.zlib (synchronous compression) also works on Rhino. RoCat.tcp
+        // is QuickJS-only: its contract is Promise-based and packages (the
+        // only scripts allowed TCP) always run QuickJS.
+        ScriptableObject.putProperty(scope, "__rocatZlibBridge__", RoCatZlibBridge(cx, scope))
+        cx.evaluateString(scope, RO_CAT_NET_WRAPPER_JS, "RoCatNet.js", 1, null)
+
         // Tahap 35: per-script settings bridge. When present the engine installs the
         // global `RoCat.settings` object (typed snapshot from the native bridge),
         // `RoCat.onSettingsChanged(fn)`, `RoCat.saveHistory/clearHistory(key, value)`
@@ -397,6 +405,33 @@ private class SyncValueFn(private val supplier: () -> Any?) : BaseFunction() {
 private fun throwJsError(cx: Context, scope: Scriptable, message: String): Nothing {
     val error = cx.newObject(scope, "Error", arrayOf<Any?>(message))
     throw JavaScriptException(error, null, 0)
+}
+
+/**
+ * Synchronous zlib bridge behind `RoCat.zlib` on Rhino (base64 in/out, same
+ * contract as QuickJS). Failures become JS-catchable `Error`s via
+ * [throwJsError], never raw Java exceptions escaping the script.
+ */
+private class RoCatZlibBridge(
+    private val cx: Context,
+    private val scope: Scriptable,
+) : ScriptableObject() {
+
+    init {
+        put("zstdCompress", this, Fn { args -> convert(args) { ScriptZlib.zstdCompressBase64(it) } })
+        put("zstdDecompress", this, Fn { args -> convert(args) { ScriptZlib.zstdDecompressBase64(it) } })
+        put("inflate", this, Fn { args -> convert(args) { ScriptZlib.inflateBase64(it) } })
+        put("deflate", this, Fn { args -> convert(args) { ScriptZlib.deflateBase64(it) } })
+    }
+
+    private fun convert(args: Array<out Any?>, operation: (String) -> String): String =
+        try {
+            operation(argString(args, 0))
+        } catch (e: Exception) {
+            throwJsError(cx, scope, e.message ?: e.javaClass.simpleName)
+        }
+
+    override fun getClassName(): String = "RoCatZlibBridge"
 }
 
 /**

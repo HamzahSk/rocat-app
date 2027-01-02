@@ -3,11 +3,13 @@ package app.rocat.scripting.quickjs
 import app.rocat.scripting.api.EngineDetection
 import app.rocat.scripting.api.RO_CAT_BROWSER_WRAPPER_JS
 import app.rocat.scripting.api.RO_CAT_CORE_WRAPPER_JS
+import app.rocat.scripting.api.RO_CAT_NET_WRAPPER_JS
 import app.rocat.scripting.api.RO_CAT_SETTINGS_WRAPPER_JS
 import app.rocat.scripting.api.ScriptEngine
 import app.rocat.scripting.api.ScriptEnvironment
 import app.rocat.scripting.api.ScriptResult
 import app.rocat.scripting.api.model.Script
+import app.rocat.scripting.api.network.TcpAccess
 import app.rocat.scripting.api.scriptpackage.PackagePaths
 import app.rocat.scripting.api.typedSettingsJson
 import com.dokar.quickjs.ModuleContent
@@ -147,7 +149,13 @@ class QuickJsScriptEngine(
         epilogue: String?,
         asModule: Boolean,
     ): ScriptResult = withContext(Dispatchers.Default) {
-        val host = QuickJsHost(client, environment, script.files, script.allowedDomains)
+        val host = QuickJsHost(
+            client,
+            environment,
+            script.files,
+            script.allowedDomains,
+            TcpAccess(allowed = script.tcpAllowed, hosts = script.tcpHosts),
+        )
         val failedModule = AtomicReference<String?>(null)
         val interruptedByWatchdog = AtomicBoolean(false)
         val quickJs = try {
@@ -182,6 +190,8 @@ class QuickJsScriptEngine(
                         )
                         quickJs.evaluate<Any?>(QUICKJS_PRELUDE_JS, "RoCatPrelude.js")
                         quickJs.evaluate<Any?>(RO_CAT_CORE_WRAPPER_JS, "RoCatCore.js")
+                        // RoCat.tcp / RoCat.zlib (prelude __rocatNet on RoCat).
+                        quickJs.evaluate<Any?>(RO_CAT_NET_WRAPPER_JS, "RoCatNet.js")
                         if (environment.browser != null) {
                             quickJs.evaluate<Any?>(RO_CAT_BROWSER_WRAPPER_JS, "RoCatBrowser.js")
                         }
@@ -284,6 +294,10 @@ class QuickJsScriptEngine(
             ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
         } finally {
             host.cancelAllDelays()
+            // Sockets never outlive the run: finishing, watchdog interrupt
+            // and caller cancellation (Batal) all close them here, which
+            // also unblocks any read/connect still parked on one.
+            host.closeAllSockets()
             try {
                 quickJs.close()
             } catch (_: Throwable) {
@@ -390,6 +404,10 @@ internal val BUILTIN_MODULES: Map<String, List<String>> = mapOf(
     "assert" to listOf("ok", "equal", "strictEqual", "deepStrictEqual"),
     "timers" to listOf("setTimeout", "setInterval", "clearTimeout", "clearInterval", "setImmediate"),
     "process" to emptyList(),
+    "net" to listOf("connect", "createConnection", "Socket", "isIP"),
+    "zlib" to listOf(
+        "zstdCompressSync", "zstdDecompressSync", "inflateSync", "deflateSync", "constants",
+    ),
 )
 
 /**

@@ -275,6 +275,85 @@ class ScriptPackageTest {
     }
 
     @Test
+    fun `tcp permission and tcpHosts parse into package and script`() {
+        val pkg = ScriptPackageParser.parse(
+            zipText(
+                "manifest.json" to manifest(
+                    ""","permissions":{"tcp":true,"tcpHosts":["Zone.Example.COM","*.cdn.example.com","127.0.0.1"]}""",
+                ),
+                "main.js" to "x",
+            ),
+        )
+        assertEquals(true, pkg.tcpPermission)
+        assertEquals(
+            listOf("zone.example.com", "*.cdn.example.com", "127.0.0.1"),
+            pkg.tcpHosts,
+        )
+        val script = pkg.toScript()
+        assertTrue(script.tcpAllowed)
+        assertEquals(pkg.tcpHosts, script.tcpHosts)
+
+        // tcp:true without tcpHosts = any host (runtime-assigned zone hosts).
+        val anyHost = ScriptPackageParser.parse(
+            zipText(
+                "manifest.json" to manifest(""","permissions":{"tcp":true}"""),
+                "main.js" to "x",
+            ),
+        )
+        assertTrue(anyHost.toScript().tcpAllowed)
+        assertTrue(anyHost.tcpHosts.isEmpty())
+
+        // Absent permission stays denied; tcpHosts alone does not grant TCP.
+        val absent = ScriptPackageParser.parse(
+            zipText("manifest.json" to manifest(), "main.js" to "x"),
+        )
+        assertEquals(null, absent.tcpPermission)
+        assertTrue(!absent.toScript().tcpAllowed)
+        val hostsOnly = ScriptPackageParser.parse(
+            zipText(
+                "manifest.json" to manifest(
+                    ""","permissions":{"tcpHosts":["example.com"]}""",
+                ),
+                "main.js" to "x",
+            ),
+        )
+        assertTrue(!hostsOnly.toScript().tcpAllowed)
+        assertEquals(listOf("example.com"), hostsOnly.tcpHosts)
+    }
+
+    @Test
+    fun `invalid tcp permission declarations are rejected`() {
+        assertTrue(
+            parseError(
+                zipText(
+                    "manifest.json" to manifest(""","permissions":{"tcp":"yes"}"""),
+                    "main.js" to "x",
+                ),
+            ).contains("permissions.tcp"),
+        )
+        assertTrue(
+            parseError(
+                zipText(
+                    "manifest.json" to manifest(
+                        ""","permissions":{"tcp":true,"tcpHosts":["https://example.com"]}""",
+                    ),
+                    "main.js" to "x",
+                ),
+            ).contains("permissions.tcpHosts"),
+        )
+        assertTrue(
+            parseError(
+                zipText(
+                    "manifest.json" to manifest(
+                        ""","permissions":{"tcp":true,"tcpHosts":"example.com"}""",
+                    ),
+                    "main.js" to "x",
+                ),
+            ).contains("permissions.tcpHosts"),
+        )
+    }
+
+    @Test
     fun `non utf8 text file is rejected`() {
         assertTrue(
             parseError(

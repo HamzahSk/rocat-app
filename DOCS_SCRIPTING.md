@@ -85,8 +85,10 @@ Token modern di dalam string/komentar tidak memicu pindah engine.
   (`createHash`/`createHmac`/`randomBytes`/`randomUUID`), `https`/`http`
   (`request`/`get` gaya callback di atas OkHttp), `buffer`, `url`, `util`
   (`format`/`promisify`/`inspect`), `events`, `path`, `querystring`,
-  `assert`, `timers`. Ini **shim, bukan Node.js penuh**: tidak ada `fs`,
-  `net`, `child_process`, atau paket npm. Di dalam paket ZIP,
+  `assert`, `timers`, `net` (socket TCP, Bab 14), `zlib`
+  (`zstdCompressSync`/`zstdDecompressSync`/`inflateSync`/`deflateSync`,
+  Bab 14). Ini **shim, bukan Node.js penuh**: tidak ada `fs`,
+  `child_process`, atau paket npm. Di dalam paket ZIP,
   `require('./lib/x')` membaca file paket (Bab 9.3).
 - Semua API RoCat yang sama seperti Rhino: `RoCatUI.*`, `RoCat.render`,
   `RoCatDOM`, `RoCatPage`, `RoCatBrowser`/`page`, `RoCat.settings`,
@@ -1429,7 +1431,9 @@ manus-ai.zip
   "permissions": {
     "domains": ["manus.im", "api.manus.im"],
     "browser": true,
-    "storage": true
+    "storage": true,
+    "tcp": true,
+    "tcpHosts": ["example.com"]
   }
 }
 ```
@@ -1477,7 +1481,9 @@ shim `http`/`https`, termasuk setiap hop redirect) dan navigasi
 dan subdomainnya; `*.cdn.example.com` hanya subdomain. Host di luar
 daftar ditolak dengan error yang menyebut host + izin manifest. Script
 tunggal tanpa manifest tidak berubah perilakunya. Izin `browser`/`storage`
-saat ini deklaratif (belum ditegakkan).
+saat ini deklaratif (belum ditegakkan). Izin TCP (`permissions.tcp` +
+opsional `permissions.tcpHosts`) ditegakkan untuk `RoCat.tcp` dan shim
+`net` — lihat Bab 14.
 
 ---
 
@@ -1612,3 +1618,87 @@ Batas jujur: selector halaman signup/login/task Manus bisa berubah
 gagal), domain tempmail bisa ditolak Manus (fallback provider sekali),
 dan inbox generator.email bersifat publik — jangan pakai akun hasil
 buatannya untuk hal penting.
+
+---
+
+## 14. TCP & Kompresi — `RoCat.tcp`, `RoCat.zlib`, shim `net`/`zlib`
+
+Untuk protokol biner di atas socket mentah (mis. server game yang memberi
+host zone saat runtime) dan kompresi zstd/zlib. `RoCat.tcp` dan shim
+`net`/`zlib` hanya ada di **QuickJS**; `RoCat.zlib` juga tersedia di Rhino.
+
+### 14.1 Izin manifest
+
+TCP bersifat **opt-in**: paket wajib menyatakan `permissions.tcp: true`.
+Script tunggal tanpa manifest dan paket tanpa field itu ditolak dengan
+error yang menyebut field yang kurang.
+
+```json
+"permissions": { "tcp": true }
+```
+
+Tanpa `tcpHosts`, host mana pun boleh dihubungi — perlu untuk host yang
+baru diketahui saat runtime (mis. zone server dari respons server).
+Bila `permissions.tcpHosts: ["example.com", "*.cdn.example.com"]` ada,
+target dibatasi ke daftar itu dengan aturan subdomain yang sama seperti
+`permissions.domains` (entri IP literal juga boleh). `tcpHosts` tanpa
+`tcp: true` tidak memberi izin. Setiap percobaan connect yang diizinkan
+dicatat di log diagnostik (host+port saja, tanpa payload). Guard domain
+`fetch` tidak berubah dan tidak berlaku untuk TCP.
+
+### 14.2 `RoCat.tcp` (Promise, payload base64)
+
+```javascript
+const sock = await RoCat.tcp.connect(host, port, { timeoutMs: 10000 });
+await sock.write(Buffer.from(packet).toString("base64"));
+const chunk = await sock.read({ timeoutMs: 5000, maxBytes: 65536 });
+// chunk: string base64 (maks maxBytes, default 64 KiB), atau null saat EOF.
+// Timeout read -> Promise reject dengan Error yang menyebut peer+timeout.
+// timeoutMs dihilangkan/0 pada read = tunggu tanpa batas (tetap dibatasi
+// wall-clock run dan penutupan socket saat run selesai/dibatalkan).
+sock.isOpen(); // boolean (false setelah close/EOF)
+sock.close();
+```
+
+Framing paket adalah tugas script, sama seperti Node `net`: satu `read`
+bisa mengembalikan potongan lebih kecil dari satu paket logis. Semua
+socket ditutup otomatis saat run selesai, timeout watchdog, atau user
+menekan Batal.
+
+### 14.3 `RoCat.zlib` (sinkron, base64)
+
+```javascript
+const compressed = RoCat.zlib.zstdCompress(base64);
+const original = RoCat.zlib.zstdDecompress(compressed);
+const deflated = RoCat.zlib.deflate(base64);   // format zlib (RFC 1950),
+const inflated = RoCat.zlib.inflate(deflated); // sama seperti Node
+```
+
+Data rusak/terpotong melempar `Error` yang menyebut operasinya. Output
+dibatasi default 16 MiB (anti zip-bomb); opsi
+`{ maxOutputLength: bytes }` sebagai argumen kedua mengubah batas itu
+(maksimum keras 64 MiB).
+
+### 14.4 Shim `net` dan `zlib` (gaya Node)
+
+```javascript
+const net = require("net");          // atau "node:net"; ESM import juga bisa
+const zlib = require("node:zlib");   // import net from "node:net" juga bisa
+
+const client = net.connect({ host, port }, () => client.write(packet));
+client.on("data", (buf) => { /* buf: Buffer */ });
+client.on("error", (err) => { /* lalu event "close" */ });
+client.on("end", () => {});          // EOF dari peer
+client.on("close", (hadError) => {});
+client.write(Buffer.from([1, 2, 3])); // Buffer | Uint8Array | string, cb opsional
+client.end();                        // half-close: FIN terkirim, respons akhir masih bisa masuk
+client.destroy();                    // tutup paksa, hentikan read-loop
+client.setNoDelay(true);             // no-op (TCP_NODELAY selalu aktif)
+
+const out = zlib.zstdDecompressSync(zlib.zstdCompressSync(buf));
+const raw = zlib.inflateSync(zlib.deflateSync(buf), { maxOutputLength: 1024 * 1024 });
+```
+
+`net.connect(port, host, cb)` juga didukung. Buffer shim mendukung helper
+protokol biner: `readUInt32BE/LE`, `readUInt16BE/LE`, `writeUInt32BE/LE`,
+`subarray`/`slice`, `equals`, `indexOf`, `concat`, `toString("base64"|"hex")`.

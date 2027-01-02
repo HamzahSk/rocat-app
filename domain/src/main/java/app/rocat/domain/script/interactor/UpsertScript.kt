@@ -44,6 +44,8 @@ class UpsertScript(private val repository: ScriptRepository) {
             files = pkg?.let { it.files + (it.entryPath to source) } ?: emptyMap(),
             allowedDomains = pkg?.allowedDomains ?: emptyList(),
             entryPath = existing?.entryPath ?: "main.js",
+            tcpAllowed = pkg?.tcpAllowed ?: false,
+            tcpHosts = pkg?.tcpHosts ?: emptyList(),
         )
         repository.upsertScript(script)
         return script

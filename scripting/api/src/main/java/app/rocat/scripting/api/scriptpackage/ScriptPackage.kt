@@ -2,6 +2,7 @@ package app.rocat.scripting.api.scriptpackage
 
 import app.rocat.scripting.api.DomainPolicy
 import app.rocat.scripting.api.model.Script
+import app.rocat.scripting.api.network.TcpPolicy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -51,6 +52,16 @@ data class ScriptPackage(
     val browserPermission: Boolean? = null,
     /** Declared `permissions.storage`, when present (not yet enforced). */
     val storagePermission: Boolean? = null,
+    /**
+     * Declared `permissions.tcp`, when present. Enforced: raw TCP
+     * (`RoCat.tcp` / `require("net")`) requires it to be `true`.
+     */
+    val tcpPermission: Boolean? = null,
+    /**
+     * Normalized `permissions.tcpHosts`; empty = any host (only meaningful
+     * with [tcpPermission] `true`).
+     */
+    val tcpHosts: List<String> = emptyList(),
 ) {
     /** Entry source; becomes [Script.source]. */
     val entrySource: String get() = files.getValue(entryPath)
@@ -71,6 +82,8 @@ data class ScriptPackage(
             files = files,
             allowedDomains = allowedDomains,
             entryPath = entryPath,
+            tcpAllowed = tcpPermission == true,
+            tcpHosts = tcpHosts,
         )
 }
 
@@ -94,7 +107,9 @@ data class ScriptPackage(
  *   "permissions": {
  *     "domains": ["manus.im"],        // optional; empty/absent = unrestricted
  *     "browser": true,                // optional, recorded only
- *     "storage": true                 // optional, recorded only
+ *     "storage": true,                // optional, recorded only
+ *     "tcp": true,                    // optional; required for RoCat.tcp/net
+ *     "tcpHosts": ["example.com"]     // optional; absent = any TCP host
  *   },
  *   "settings": [ ... ]               // optional, kept raw in manifest.json
  * }
@@ -307,6 +322,8 @@ object ScriptPackageParser {
         val allowedDomains = parseDomains(permissions)
         val browserPermission = optionalBoolean(permissions, "browser")
         val storagePermission = optionalBoolean(permissions, "storage")
+        val tcpPermission = optionalBoolean(permissions, "tcp")
+        val tcpHosts = parseTcpHosts(permissions)
 
         val settings = manifest["settings"]?.also { element ->
             if (element !is JsonArray && element !is JsonObject) {
@@ -342,23 +359,49 @@ object ScriptPackageParser {
             settings = settings,
             browserPermission = browserPermission,
             storagePermission = storagePermission,
+            tcpPermission = tcpPermission,
+            tcpHosts = tcpHosts,
         )
     }
 
-    private fun parseDomains(permissions: JsonObject?): List<String> {
-        val domainsElement = permissions?.get("domains") ?: return emptyList()
-        val array = domainsElement as? JsonArray
-            ?: fail("manifest permissions.domains must be an array of domain strings")
-        val domains = array.map { element ->
-            val raw = (element as? JsonPrimitive)?.contentOrNull
-                ?: fail("manifest permissions.domains entries must be strings")
-            if (!DomainPolicy.isValidDomainEntry(raw)) {
-                fail("manifest permissions.domains entry \"$raw\" is not a valid domain " +
-                    "(use e.g. \"manus.im\" or \"*.manus.im\", without scheme, port or path)")
+    private fun parseDomains(permissions: JsonObject?): List<String> =
+        parseHostList(
+            permissions = permissions,
+            field = "domains",
+            isValid = DomainPolicy::isValidDomainEntry,
+            normalize = DomainPolicy::normalizeDomainEntry,
+            hint = "use e.g. \"manus.im\" or \"*.manus.im\", without scheme, port or path",
+        )
+
+    private fun parseTcpHosts(permissions: JsonObject?): List<String> =
+        parseHostList(
+            permissions = permissions,
+            field = "tcpHosts",
+            isValid = TcpPolicy::isValidHostEntry,
+            normalize = TcpPolicy::normalizeHostEntry,
+            hint = "use e.g. \"example.com\", \"*.example.com\" or an IP literal, " +
+                "without scheme, port or path",
+        )
+
+    private fun parseHostList(
+        permissions: JsonObject?,
+        field: String,
+        isValid: (String) -> Boolean,
+        normalize: (String) -> String,
+        hint: String,
+    ): List<String> {
+        val element = permissions?.get(field) ?: return emptyList()
+        val array = element as? JsonArray
+            ?: fail("manifest permissions.$field must be an array of host strings")
+        val hosts = array.map { item ->
+            val raw = (item as? JsonPrimitive)?.contentOrNull
+                ?: fail("manifest permissions.$field entries must be strings")
+            if (!isValid(raw)) {
+                fail("manifest permissions.$field entry \"$raw\" is not a valid host ($hint)")
             }
-            DomainPolicy.normalizeDomainEntry(raw)
+            normalize(raw)
         }
-        return domains.distinct()
+        return hosts.distinct()
     }
 
     private fun resolveIcon(iconRaw: String?, entries: Map<String, ByteArray>): String {

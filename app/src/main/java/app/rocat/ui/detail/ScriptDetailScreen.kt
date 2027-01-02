@@ -168,6 +168,14 @@ private fun MetadataCard(script: Script, onToggle: (Boolean) -> Unit) {
                     "Allowed domains",
                     script.allowedDomains.ifEmpty { listOf("Unrestricted") }.joinToString(", "),
                 )
+                DetailRow(
+                    "TCP",
+                    when {
+                        !script.tcpAllowed -> "Not allowed"
+                        script.tcpHosts.isEmpty() -> "Allowed (any host)"
+                        else -> "Allowed (${script.tcpHosts.joinToString(", ")})"
+                    },
+                )
             }
         }
     }

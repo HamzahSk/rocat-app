@@ -47,6 +47,19 @@ data class Script(
     val allowedDomains: List<String> = emptyList(),
     /** Entry file path inside [files] for packages; `main.js` by default. */
     val entryPath: String = "main.js",
+    /**
+     * Manifest `permissions.tcp` for packages. Unlike [allowedDomains], TCP
+     * is opt-in: `false` (single-file scripts, packages without the field)
+     * means `RoCat.tcp` / `require("net")` connections are rejected.
+     */
+    val tcpAllowed: Boolean = false,
+    /**
+     * Manifest `permissions.tcpHosts`. Empty with [tcpAllowed] = any host
+     * (runtime-assigned hosts cannot be listed ahead of time); non-empty
+     * restricts TCP targets with the same subdomain rules as
+     * [allowedDomains].
+     */
+    val tcpHosts: List<String> = emptyList(),
 ) {
     /** True when this script is a ZIP package rather than a single `.js` file. */
     val isPackage: Boolean get() = files.isNotEmpty()

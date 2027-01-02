@@ -59,6 +59,10 @@ logcat = { group = "com.squareup.logcat", name = "logcat", version.ref = "logcat
 
 rhino = { group = "org.mozilla", name = "rhino", version = "1.7.15" }
 quickjs-kt = { module = "io.github.dokar3:quickjs-kt", version = "1.1.5" }
+# zstd untuk RoCat.zlib / shim zlib. Artefak yang dipakai di Android adalah
+# varian @aar (jni/<abi>/libzstd-jni-*.so); jar polosnya berisi native desktop
+# dan hanya dipakai unit test JVM (lihat scripting/api/build.gradle.kts).
+zstd-jni = { module = "com.github.luben:zstd-jni", version = "1.6.0-3" }
 
 coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
 coil-network-okhttp = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil" }

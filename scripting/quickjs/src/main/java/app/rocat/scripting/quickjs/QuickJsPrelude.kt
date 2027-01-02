@@ -9,8 +9,12 @@ package app.rocat.scripting.quickjs
  * small means no reflection bindings and no ProGuard keep rules for our code.
  *
  * Written without template literals so it can live in a Kotlin raw string.
+ * Split into two const parts: a single const String would exceed the
+ * 64 KiB UTF-8 constant limit of a class file.
  */
-internal const val QUICKJS_PRELUDE_JS: String = """
+internal val QUICKJS_PRELUDE_JS: String = QUICKJS_PRELUDE_PART_1 + QUICKJS_PRELUDE_PART_2
+
+private const val QUICKJS_PRELUDE_PART_1: String = """
 (function () {
     "use strict";
     var hostSync = globalThis.__rocatHost;
@@ -297,10 +301,93 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             return utf8Decode(bytes);
         };
         bytes.toJSON = function () { return { type: "Buffer", data: Array.from(bytes) }; };
+        // Binary-protocol helpers (net/zlib shims hand scripts these
+        // buffers; Node code expects readUInt32BE/subarray/equals/...).
+        function view() {
+            return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        }
+        bytes.equals = function (other) {
+            if (!other || other.length !== bytes.length) return false;
+            for (var i = 0; i < bytes.length; i++) if (bytes[i] !== other[i]) return false;
+            return true;
+        };
+        bytes.indexOf = function (value, byteOffset) {
+            var needle = typeof value === "string" ? utf8Encode(value)
+                : value instanceof Uint8Array ? value : null;
+            var start = Math.max(0, Math.trunc(Number(byteOffset)) || 0);
+            if (typeof value === "number") {
+                for (var i = start; i < bytes.length; i++) if (bytes[i] === (value & 255)) return i;
+                return -1;
+            }
+            if (!needle || needle.length === 0) return -1;
+            for (var j = start; j + needle.length <= bytes.length; j++) {
+                var match = true;
+                for (var k = 0; k < needle.length; k++) {
+                    if (bytes[j + k] !== needle[k]) { match = false; break; }
+                }
+                if (match) return j;
+            }
+            return -1;
+        };
+        bytes.includes = function (value, byteOffset) {
+            return bytes.indexOf(value, byteOffset) >= 0;
+        };
+        bytes.subarray = function (start, end) {
+            return decorateBuffer(Uint8Array.prototype.subarray.call(bytes, start, end));
+        };
+        bytes.slice = bytes.subarray;
+        bytes.fill = function (value, start, end) {
+            var v = typeof value === "string" ? utf8Encode(value)[0] : Number(value) & 255;
+            Uint8Array.prototype.fill.call(bytes, v || 0, start, end);
+            return bytes;
+        };
+        bytes.copy = function (target, targetStart, sourceStart, sourceEnd) {
+            var src = bytes.subarray(sourceStart || 0, sourceEnd);
+            target.set(src, targetStart || 0);
+            return src.length;
+        };
+        bytes.readUInt8 = function (offset) { return view().getUint8(offset || 0); };
+        bytes.readInt8 = function (offset) { return view().getInt8(offset || 0); };
+        bytes.readUInt16BE = function (offset) { return view().getUint16(offset || 0, false); };
+        bytes.readUInt16LE = function (offset) { return view().getUint16(offset || 0, true); };
+        bytes.readInt16BE = function (offset) { return view().getInt16(offset || 0, false); };
+        bytes.readInt16LE = function (offset) { return view().getInt16(offset || 0, true); };
+        bytes.readUInt32BE = function (offset) { return view().getUint32(offset || 0, false); };
+        bytes.readUInt32LE = function (offset) { return view().getUint32(offset || 0, true); };
+        bytes.readInt32BE = function (offset) { return view().getInt32(offset || 0, false); };
+        bytes.readInt32LE = function (offset) { return view().getInt32(offset || 0, true); };
+        bytes.writeUInt8 = function (value, offset) {
+            view().setUint8(offset || 0, value);
+            return (offset || 0) + 1;
+        };
+        bytes.writeUInt16BE = function (value, offset) {
+            view().setUint16(offset || 0, value, false);
+            return (offset || 0) + 2;
+        };
+        bytes.writeUInt16LE = function (value, offset) {
+            view().setUint16(offset || 0, value, true);
+            return (offset || 0) + 2;
+        };
+        bytes.writeUInt32BE = function (value, offset) {
+            view().setUint32(offset || 0, value, false);
+            return (offset || 0) + 4;
+        };
+        bytes.writeUInt32LE = function (value, offset) {
+            view().setUint32(offset || 0, value, true);
+            return (offset || 0) + 4;
+        };
+        bytes.writeInt32BE = function (value, offset) {
+            view().setInt32(offset || 0, value, false);
+            return (offset || 0) + 4;
+        };
+        bytes.writeInt32LE = function (value, offset) {
+            view().setInt32(offset || 0, value, true);
+            return (offset || 0) + 4;
+        };
         return bytes;
     }
     var BufferShim = {
-        from: function (input, enc) {
+        from: function (input, enc, length) {
             if (typeof input === "string") {
                 var e = (enc || "utf8").toLowerCase();
                 if (e === "base64") return decorateBuffer(base64ToBytes(input));
@@ -317,7 +404,13 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             if (input && typeof input === "object" && input.type === "Buffer" && Array.isArray(input.data)) {
                 return decorateBuffer(new Uint8Array(input.data));
             }
-            if (input instanceof ArrayBuffer) return decorateBuffer(new Uint8Array(input));
+            if (input instanceof ArrayBuffer) {
+                var offset = typeof enc === "number" ? Math.max(0, Math.trunc(enc)) : 0;
+                var view = length === undefined
+                    ? new Uint8Array(input, offset)
+                    : new Uint8Array(input, offset, Math.max(0, Math.trunc(Number(length)) || 0));
+                return decorateBuffer(new Uint8Array(view));
+            }
             throw new TypeError("Buffer.from: unsupported input");
         },
         alloc: function (size, fill) {
@@ -969,8 +1062,340 @@ internal const val QUICKJS_PRELUDE_JS: String = """
         };
     }
 
+"""
+
+private const val QUICKJS_PRELUDE_PART_2: String = """
+    // ---------------- RoCat.tcp / RoCat.zlib + net/zlib shims ----------------
+    // Raw TCP is opt-in per package manifest (permissions.tcp, optional
+    // permissions.tcpHosts); the host enforces it and rejects connect with a
+    // clear Error when not declared. Payloads cross the host boundary as
+    // base64. RoCat.tcp/RoCat.zlib are attached to the RoCat object by
+    // RoCatNet.js (evaluated after the core wrapper defines RoCat).
+    function tcpSocketObject(id) {
+        return {
+            // Host socket id (internal; the net shim needs it for shutdown).
+            _id: id,
+            write: function (base64) {
+                return callAsync("tcp.write", { id: id, dataBase64: String(base64) })
+                    .then(function () { return undefined; });
+            },
+            // Resolves a base64 chunk (at most maxBytes, default 64 KiB), or
+            // null on EOF. timeoutMs omitted/0 waits indefinitely; a timeout
+            // rejects with an Error naming the peer and the timeout.
+            read: function (options) {
+                var o = options || {};
+                return callAsync("tcp.read", {
+                    id: id,
+                    timeoutMs: o.timeoutMs === null || o.timeoutMs === undefined
+                        ? 0 : Math.trunc(Number(o.timeoutMs)) || 0,
+                    maxBytes: o.maxBytes === null || o.maxBytes === undefined
+                        ? 0 : Math.trunc(Number(o.maxBytes)) || 0
+                });
+            },
+            close: function () {
+                try { call("tcp.close", { id: id }); } catch (e) {}
+            },
+            isOpen: function () {
+                try { return !!call("tcp.isOpen", { id: id }); }
+                catch (e) { return false; }
+            }
+        };
+    }
+    var rocatTcp = {
+        connect: function (host, port, options) {
+            var o = options || {};
+            return callAsync("tcp.connect", {
+                host: String(host),
+                port: Math.trunc(Number(port)),
+                timeoutMs: o.timeoutMs === null || o.timeoutMs === undefined
+                    ? 0 : Math.trunc(Number(o.timeoutMs)) || 0
+            }).then(function (res) { return tcpSocketObject(res.id); });
+        }
+    };
+    function zlibCall(method, base64, options) {
+        var max = options && options.maxOutputLength !== null &&
+            options.maxOutputLength !== undefined
+            ? Math.trunc(Number(options.maxOutputLength)) : 0;
+        return call("zlib." + method, {
+            dataBase64: String(base64),
+            maxOutputLength: isNaN(max) ? 0 : max
+        });
+    }
+    var rocatZlib = {
+        zstdCompress: function (base64, options) { return zlibCall("zstdCompress", base64, options); },
+        zstdDecompress: function (base64, options) { return zlibCall("zstdDecompress", base64, options); },
+        inflate: function (base64, options) { return zlibCall("inflate", base64, options); },
+        deflate: function (base64, options) { return zlibCall("deflate", base64, options); }
+    };
+    globalThis.__rocatNet = { tcp: rocatTcp, zlib: rocatZlib };
+
+    // require("zlib"): synchronous Buffer->Buffer, Node names/semantics.
+    // inflate/deflate are the zlib wrapper format (like Node), zstd uses
+    // zstd frames. { maxOutputLength } is enforced by the host.
+    function zlibInputBytes(input) {
+        if (typeof input === "string") return utf8Encode(input);
+        if (input instanceof Uint8Array) return input;
+        if (typeof ArrayBuffer !== "undefined" && input instanceof ArrayBuffer) {
+            return new Uint8Array(input);
+        }
+        if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+            return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        }
+        if (Array.isArray(input)) return new Uint8Array(input);
+        throw new TypeError("zlib: input must be a Buffer, Uint8Array, ArrayBuffer or string");
+    }
+    function zlibSync(method) {
+        return function (input, options) {
+            var result = zlibCall(method, bytesToBase64(zlibInputBytes(input)), options || {});
+            return decorateBuffer(base64ToBytes(result));
+        };
+    }
+    var zlibShim = {
+        zstdCompressSync: zlibSync("zstdCompress"),
+        zstdDecompressSync: zlibSync("zstdDecompress"),
+        inflateSync: zlibSync("inflate"),
+        deflateSync: zlibSync("deflate"),
+        constants: { Z_DEFAULT_COMPRESSION: -1, Z_BEST_COMPRESSION: 9, Z_BEST_SPEED: 1 }
+    };
+
+    // require("net"): event-emitter socket over RoCat.tcp with a read loop.
+    // Events: connect, data (Buffer, or string after setEncoding), error,
+    // end (peer EOF), close (hadError). destroy() stops the loop and closes
+    // the host socket; end() half-closes the write side so a final response
+    // can still arrive before end/close.
+    function NetSocket() {
+        EventEmitterShim.call(this);
+        this._sock = null;
+        this._destroyed = false;
+        this._closeEmitted = false;
+        this._ended = false;
+        this._paused = false;
+        this._encoding = null;
+        this._writeQueue = [];
+        this._pendingChunk = null;
+        this.remoteAddress = null;
+        this.remotePort = null;
+        this.destroyed = false;
+    }
+    NetSocket.prototype = Object.create(EventEmitterShim.prototype);
+    NetSocket.prototype.constructor = NetSocket;
+    NetSocket.prototype._emitError = function (err) {
+        var error = err instanceof Error ? err : new Error(String(err));
+        if (!this.emit("error", error)) {
+            globalThis.console.error("net socket error (no 'error' listener): " + error.message);
+        }
+    };
+    NetSocket.prototype._emitClose = function (hadError) {
+        if (this._closeEmitted) return;
+        this._closeEmitted = true;
+        this.destroyed = true;
+        if (this._sock) {
+            var sock = this._sock;
+            this._sock = null;
+            sock.close();
+        }
+        this.emit("close", !!hadError);
+    };
+    NetSocket.prototype._flushWrites = function () {
+        var self = this;
+        var queue = this._writeQueue;
+        this._writeQueue = [];
+        queue.forEach(function (item) { self._writeNow(item.bytes, item.cb); });
+    };
+    NetSocket.prototype._writeNow = function (bytes, cb) {
+        var self = this;
+        this._sock.write(bytesToBase64(bytes)).then(function () {
+            if (typeof cb === "function") cb();
+        }).catch(function (err) {
+            if (typeof cb === "function") cb(err);
+            else if (!self._destroyed) self._emitError(err);
+        });
+    };
+    NetSocket.prototype.write = function (data, encoding, cb) {
+        if (typeof encoding === "function") { cb = encoding; encoding = null; }
+        var bytes;
+        if (typeof data === "string") {
+            var enc = (encoding || "utf8").toLowerCase();
+            bytes = enc === "base64" ? base64ToBytes(data)
+                : enc === "hex" ? hexToBytes(data)
+                : enc === "latin1" || enc === "binary"
+                    ? BufferShim.from(data, "latin1")
+                    : utf8Encode(data);
+        } else {
+            bytes = zlibInputBytes(data);
+        }
+        if (this._destroyed || this._closeEmitted) {
+            var err = new Error("net socket write after destroy/close");
+            if (typeof cb === "function") queueMicrotask(function () { cb(err); });
+            else this._emitError(err);
+            return false;
+        }
+        if (!this._sock) {
+            this._writeQueue.push({ bytes: bytes, cb: cb });
+        } else {
+            this._writeNow(bytes, cb);
+        }
+        return true;
+    };
+    NetSocket.prototype.end = function (data, encoding, cb) {
+        if (typeof data === "function") { cb = data; data = null; }
+        if (typeof encoding === "function") { cb = encoding; encoding = null; }
+        var self = this;
+        var finish = function () {
+            self._ended = true;
+            if (self._sock) {
+                // Half-close via the host shutdown op (not part of the
+                // RoCat.tcp contract): FIN goes out, reads continue to EOF.
+                try { call("tcp.shutdown", { id: self._sockId }); } catch (e) {}
+            }
+            if (typeof cb === "function") cb();
+            if (!self._sock) self._emitClose(false);
+        };
+        if (data !== null && data !== undefined) {
+            this.write(data, encoding, function (err) {
+                if (err) {
+                    if (typeof cb === "function") cb(err);
+                    else self._emitError(err);
+                    return;
+                }
+                finish();
+            });
+        } else if (!this._sock && !this._destroyed) {
+            // Still connecting: end once connected (queued like a write).
+            this._writeQueue.push({ bytes: new Uint8Array(0), cb: function () { finish(); } });
+        } else {
+            finish();
+        }
+        return this;
+    };
+    NetSocket.prototype.destroy = function (err) {
+        if (this._destroyed) return this;
+        this._destroyed = true;
+        this.destroyed = true;
+        this._writeQueue = [];
+        if (err) this._emitError(err);
+        this._emitClose(!!err);
+        return this;
+    };
+    NetSocket.prototype.setNoDelay = function () { return this; };
+    NetSocket.prototype.setKeepAlive = function () { return this; };
+    NetSocket.prototype.setEncoding = function (encoding) {
+        this._encoding = encoding ? String(encoding).toLowerCase() : null;
+        return this;
+    };
+    NetSocket.prototype.pause = function () { this._paused = true; return this; };
+    NetSocket.prototype.resume = function () {
+        this._paused = false;
+        if (this._pendingChunk !== null && !this._destroyed) {
+            var chunk = this._pendingChunk;
+            this._pendingChunk = null;
+            this._deliver(chunk);
+            this._readLoop();
+        }
+        return this;
+    };
+    NetSocket.prototype._deliver = function (bytes) {
+        if (this._encoding) {
+            this.emit("data", decorateBuffer(bytes).toString(this._encoding));
+        } else {
+            this.emit("data", decorateBuffer(bytes));
+        }
+    };
+    NetSocket.prototype._readLoop = function () {
+        var self = this;
+        if (this._destroyed || this._closeEmitted || !this._sock || this._paused) return;
+        this._sock.read({ timeoutMs: 0, maxBytes: 65536 }).then(function (base64) {
+            if (self._destroyed || self._closeEmitted) return;
+            if (base64 === null) {
+                self.emit("end");
+                self._emitClose(false);
+                return;
+            }
+            var bytes = base64ToBytes(base64);
+            if (self._paused) {
+                self._pendingChunk = bytes;
+                return;
+            }
+            try {
+                self._deliver(bytes);
+            } catch (e) {
+                globalThis.console.error(e);
+            }
+            self._readLoop();
+        }).catch(function (err) {
+            if (self._destroyed || self._closeEmitted) return;
+            self._emitError(err);
+            self._emitClose(true);
+        });
+    };
+    NetSocket.prototype.connect = function (options, host, cb) {
+        var self = this;
+        var target = parseNetConnectArgs(options, host, cb);
+        if (target.cb) this.once("connect", target.cb);
+        this.remoteAddress = target.host;
+        this.remotePort = target.port;
+        rocatTcp.connect(target.host, target.port, { timeoutMs: target.timeoutMs })
+            .then(function (sock) {
+                if (self._destroyed) {
+                    sock.close();
+                    return;
+                }
+                self._sock = sock;
+                self._sockId = sock._id;
+                self.emit("connect");
+                self._flushWrites();
+                self._readLoop();
+            })
+            .catch(function (err) {
+                if (self._destroyed) return;
+                var queued = self._writeQueue;
+                self._writeQueue = [];
+                queued.forEach(function (item) {
+                    if (typeof item.cb === "function") item.cb(err);
+                });
+                self._emitError(err);
+                self._emitClose(true);
+            });
+        return this;
+    };
+    function parseNetConnectArgs(options, host, cb) {
+        var target = { host: "localhost", port: 0, timeoutMs: 0, cb: null };
+        if (options && typeof options === "object") {
+            target.host = String(options.host || options.hostname || "localhost");
+            target.port = Math.trunc(Number(options.port)) || 0;
+            if (options.timeoutMs !== null && options.timeoutMs !== undefined) {
+                target.timeoutMs = Math.trunc(Number(options.timeoutMs)) || 0;
+            }
+            if (typeof host === "function") target.cb = host;
+        } else {
+            target.port = Math.trunc(Number(options)) || 0;
+            if (typeof host === "string") target.host = host;
+            else if (typeof host === "function") target.cb = host;
+            if (typeof cb === "function") target.cb = cb;
+        }
+        return target;
+    }
+    function netConnect(options, host, cb) {
+        var socket = new NetSocket();
+        socket.connect(options, host, cb);
+        return socket;
+    }
+    var netShim = {
+        connect: netConnect,
+        createConnection: netConnect,
+        Socket: NetSocket,
+        isIP: function (value) {
+            var s = String(value);
+            if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return 4;
+            if (s.indexOf(":") >= 0 && /^[0-9a-fA-F:.]+$/.test(s)) return 6;
+            return 0;
+        }
+    };
+
     var builtins = {
         crypto: cryptoShim,
+        net: netShim,
+        zlib: zlibShim,
         buffer: { Buffer: BufferShim },
         url: { URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams },
         util: utilShim,
