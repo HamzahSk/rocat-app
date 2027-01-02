@@ -195,6 +195,22 @@ class QuickJsScriptEngine(
                         // (and stack traces name package files).
                         val fileName = if (script.files.isNotEmpty()) script.entryPath else script.name
                         val raw = quickJs.evaluate<Any?>(code, fileName, asModule = asModule)
+                        if (epilogue != null) {
+                            // evaluate returns early when the entry handler
+                            // parks on an await with no host job pending
+                            // (raw is a pending Promise). Wait for the
+                            // prelude's finish signal; the watchdog and
+                            // wall clock bound this wait, and caller
+                            // cancellation propagates through delay().
+                            while (!host.finished.get()) {
+                                delay(20)
+                            }
+                            host.entryError.get()?.let { entryError ->
+                                return@withTimeout ScriptResult.Failure(
+                                    "JS error: $entryError",
+                                )
+                            }
+                        }
                         val value = host.result.get() ?: rawValueToString(raw)
                         ScriptResult.Success(value)
                     }

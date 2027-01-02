@@ -1135,8 +1135,11 @@ internal const val QUICKJS_PRELUDE_JS: String = """
                 if (typeof mainFn === "function") {
                     call("setResult", { value: serializeResult(result, mode || "execute") });
                 }
+            } catch (e) {
+                call("setError", { value: String((e && e.stack) || e) });
             } finally {
                 globalThis.__rocatClearAllTimers();
+                call("finish", {});
             }
         })();
     };
@@ -1148,8 +1151,11 @@ internal const val QUICKJS_PRELUDE_JS: String = """
                 }
                 var result = await fn.apply(null, args || []);
                 call("setResult", { value: serializeResult(result, mode || "invoke") });
+            } catch (e) {
+                call("setError", { value: String((e && e.stack) || e) });
             } finally {
                 globalThis.__rocatClearAllTimers();
+                call("finish", {});
             }
         })();
     };

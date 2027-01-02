@@ -58,6 +58,17 @@ internal class QuickJsHost(
     private val allowedDomains: List<String> = emptyList(),
 ) {
     val result = AtomicReference<String?>(null)
+
+    /**
+     * Entry-point completion signal from the prelude (`__rocatFinish` /
+     * `__rocatInvokeFn` finally). quickjs-kt `evaluate` returns as soon as
+     * the entry IIFE parks on an await with no host job pending (the raw
+     * value is a pending Promise), so the engine waits on this flag —
+     * bounded by the watchdog/wall clock — instead of reporting Success
+     * while the handler is still running.
+     */
+    val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+    val entryError = AtomicReference<String?>(null)
     val lastJsActivityMillis = AtomicLong(System.currentTimeMillis())
     val inFlightHostCalls = AtomicInteger(0)
 
@@ -152,6 +163,14 @@ internal class QuickJsHost(
             op == "console" -> console(payload)
             op == "setResult" -> {
                 result.set(payload.str("value"))
+                JsonNull
+            }
+            op == "setError" -> {
+                entryError.set(payload.str("value"))
+                JsonNull
+            }
+            op == "finish" -> {
+                finished.set(true)
                 JsonNull
             }
             op == "cancelDelay" -> {

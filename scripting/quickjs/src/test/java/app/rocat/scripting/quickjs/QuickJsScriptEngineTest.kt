@@ -516,7 +516,8 @@ class QuickJsScriptEngineTest {
             "buatAkun",
             mapOf("email" to "a@b.c"),
         )
-        assertEquals("200:jadi", successValue(result))
+        // Named-invoke string results are JSON-encoded (serializeResult).
+        assertEquals("\"200:jadi\"", successValue(result))
     }
 
     @Test
