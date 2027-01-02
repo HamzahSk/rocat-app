@@ -318,7 +318,7 @@ function createHttp(deps, base, hostLabel, providerId) {
       if (bodyText != null) event.bodySnippet = redactDiagnosticSnippet(bodyText);
       emitDiagnostic(event);
     }
-    var init = { method: method, headers: headers };
+    var init = { method: method, headers: headers, timeoutMs: limitMs };
     if (opts.body !== undefined) init.body = opts.body;
     var result;
     try { result = fetchImpl(base + path, init); }
@@ -330,6 +330,10 @@ function createHttp(deps, base, hostLabel, providerId) {
       var status = res && typeof res.status === 'number' ? res.status : 0;
       var hostError = res && res.error != null && String(res.error).trim() !== '' ? String(res.error) : null;
       if (status === 0 || hostError) {
+        if (hostError && /timeout/i.test(hostError)) {
+          diagnostic('timeout', status, res && res.headers, 'TEMPMAIL_REQUEST_TIMEOUT');
+          throw timeoutError(limitMs, remaining !== null && remaining <= requestTimeoutMs);
+        }
         diagnostic('network-error', status, res && res.headers, 'TEMPMAIL_NETWORK');
         throw networkError(status, hostError || 'respons tanpa status HTTP');
       }

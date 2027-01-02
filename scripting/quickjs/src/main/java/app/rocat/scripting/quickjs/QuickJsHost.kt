@@ -241,7 +241,23 @@ internal class QuickJsHost(
         val body = payload["body"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull
         val mime = headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value
             ?: "application/json; charset=utf-8"
-        return client.scriptFetch(url, method, headers, body, mime, allowedDomains)
+        // Host-enforced per-request timeout: a JS Promise.race timer does
+        // NOT cut a hanging fetchAsync (quickjs-kt pumps async jobs only
+        // as they settle — proven by CI test), so the deadline must live
+        // here, where cancellation also cancels the OkHttp call.
+        val timeoutMs = payload.long("timeoutMs", 0)
+        if (timeoutMs <= 0) {
+            return client.scriptFetch(url, method, headers, body, mime, allowedDomains)
+        }
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            client.scriptFetch(url, method, headers, body, mime, allowedDomains)
+        }
+            ?: FetchResult(
+                status = 0,
+                headers = emptyMap(),
+                body = "",
+                error = "timeout after ${timeoutMs}ms",
+            )
     }
 
     private fun fetchValue(payload: JsonObject, fetched: FetchResult): JsonElement =

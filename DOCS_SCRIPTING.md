@@ -130,6 +130,11 @@ Kontrak header/cookie Response:
 - Kegagalan jaringan tidak melempar: Response datang dengan `status: 0`
   dan field `error` berisi sebabnya. Script wajib mengecek
   `res.error`/`res.status === 0` sebelum mem-parse `body`.
+- `options.timeoutMs` (fetch/fetchAsync): batas waktu per request yang
+  ditegakkan host (request OkHttp dibatalkan, Response `status: 0`,
+  `error: "timeout after Nms"`). Pakai ini untuk provider yang bisa
+  menggantung — `Promise.race` dengan `setTimeout` saja tidak memutus
+  `fetchAsync` yang menggantung.
 
 ### 0.4 Watchdog engine modern
 

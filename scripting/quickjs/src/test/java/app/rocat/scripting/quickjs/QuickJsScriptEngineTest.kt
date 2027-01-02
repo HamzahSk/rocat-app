@@ -493,12 +493,12 @@ class QuickJsScriptEngineTest {
     }
 
     @Test
-    fun `setTimeout races a hanging fetchAsync while handler is parked`() = runBlocking {
-        // The temp-mail timeout contract (Promise.race of fetchAsync vs a
-        // setTimeout timer) only works if prelude timers keep firing while
-        // the handler is parked on a fetch that never answers: the timer
-        // is a separate host delay job, so it must win the race and let
-        // the handler finish instead of Running until the wall clock.
+    fun `fetchAsync timeoutMs cuts a hanging fetch while handler is parked`() = runBlocking {
+        // The temp-mail timeout contract: a JS Promise.race timer does
+        // NOT cut a hanging fetchAsync (this test proved it: the handler
+        // finished only when the fetch settled), so fetchAsync carries a
+        // host-enforced timeoutMs deadline that cancels the OkHttp call
+        // and answers status 0 + error "timeout after ...ms".
         server.enqueue(
             MockResponse().setResponseCode(200).setBody("lambat")
                 .setHeadersDelay(2_500, TimeUnit.MILLISECONDS),
@@ -510,10 +510,9 @@ class QuickJsScriptEngineTest {
                 script(
                     """
                     async function buatAkun(inputs) {
-                        const timeout = new Promise((resolve) =>
-                            setTimeout(() => resolve("timeout"), 100));
-                        const fetched = fetchAsync("$url").then((res) => "fetch:" + res.status);
-                        return await Promise.race([fetched, timeout]);
+                        const res = await fetchAsync("$url", { timeoutMs: 100 });
+                        return res.status === 0 && /timeout/.test(res.error || "")
+                            ? "timeout" : "fetch:" + res.status;
                     }
                     """.trimIndent(),
                 ),
@@ -524,7 +523,7 @@ class QuickJsScriptEngineTest {
         }
         assertEquals("\"timeout\"", successValue(result))
         assertTrue(
-            "timer must cut the hanging fetch, took ${System.currentTimeMillis() - startedAt}ms",
+            "host timeout must cut the hanging fetch, took ${System.currentTimeMillis() - startedAt}ms",
             System.currentTimeMillis() - startedAt < 2_000,
         )
     }

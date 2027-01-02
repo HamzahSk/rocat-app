@@ -135,12 +135,17 @@ internal const val QUICKJS_PRELUDE_JS: String = """
         var method = "GET";
         var headers = {};
         var body = null;
+        var timeoutMs = null;
         if (typeof options === "string") {
             method = options;
         } else if (options && typeof options === "object") {
             if (options.method) method = String(options.method);
             headers = normalizeHeaders(options.headers);
             if (options.body !== null && options.body !== undefined) body = options.body;
+            if (options.timeoutMs !== null && options.timeoutMs !== undefined) {
+                var t = Math.trunc(Number(options.timeoutMs));
+                if (isFinite(t) && t > 0) timeoutMs = t;
+            }
         }
         if (headersArg && typeof headersArg === "object") headers = normalizeHeaders(headersArg);
         if (bodyArg !== null && bodyArg !== undefined) body = bodyArg;
@@ -151,7 +156,7 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             });
             if (!hasContentType) headers["Content-Type"] = "application/json; charset=utf-8";
         }
-        return { url: String(url), method: method, headers: headers, body: body };
+        return { url: String(url), method: method, headers: headers, body: body, timeoutMs: timeoutMs };
     }
     function makeResponse(result, url) {
         var body = result && result.body !== null && result.body !== undefined ? String(result.body) : "";
