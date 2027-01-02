@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.webkit.WebView
 import app.rocat.core.common.injekt.Injekt
+import app.rocat.core.common.log.AppLog
 import app.rocat.core.common.network.NetworkHelper
 import app.rocat.crash.CrashHandler
 import app.rocat.di.AppModule
@@ -19,6 +20,11 @@ import okio.Path.Companion.toPath
 class RoApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
+
+        // Error log to Android/data/<package>/files/logs/rocat-error.log
+        // (no storage permission needed). First, so startup failures and
+        // the crash handler below can already write to it.
+        AppLog.init(this)
 
         LogcatLogger.install()
 

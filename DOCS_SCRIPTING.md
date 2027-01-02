@@ -9,8 +9,19 @@ sinkron berbasis OkHttp, dan integrasi Media3/ExoPlayer untuk pemutaran HLS.
 
 ## Ringkasan Eksekusi & Linguistik
 
-Skrip RoCat adalah **JavaScript murni** yang dijalankan oleh mesin **Rhino 1.7.15**
-dalam mode interpretasi. Dua konsekuensi penting:
+RoCat menjalankan **dua mesin JavaScript** (dual-engine):
+
+- **QuickJS (modern)** — untuk skrip dengan sintaks modern: `async`/`await`,
+  `class`, optional chaining `?.`, nullish `??`, spread, ES Modules +
+  top-level await, timer, `console`, dan shim Node (`require('crypto')` dll).
+  Lihat **Bab 0** di bawah.
+- **Rhino 1.7.15 (legacy)** — skrip lama tanpa sintaks modern tetap berjalan
+  persis seperti sebelumnya, dalam mode interpretasi sinkron.
+
+Pemilihan mesin otomatis per skrip, atau paksa lewat metadata
+`// @engine quickjs` / `// @engine rhino` (lihat Bab 0.1).
+
+### Batasan mesin legacy (Rhino)
 
 | Hal | Fakta |
 |-----|-------|
@@ -34,6 +45,109 @@ Global yang tersedia di setiap skrip:
   `page` = facade global praktis yang mengendalikan satu tab WebView tersembunyi;
   Tahap 30: `page.click` memakai **tap native** MotionEvent, bukan JS `el.click()`).
 - `JSON`, `Math`, `String`, `encodeURIComponent`, dll. — standar JS.
+
+---
+
+## 0. Engine Modern (QuickJS)
+
+### 0.1 Pemilihan engine
+
+| Cara | Hasil |
+|------|-------|
+| `// @engine quickjs` atau `// @engine modern` | QuickJS |
+| `// @engine rhino` atau `// @engine legacy` | Rhino |
+| Tanpa metadata, ada sintaks modern (`import`/`export` top-level, `async function`, `await`, `class`, `?.`, `??`) | QuickJS |
+| Tanpa metadata, tanpa sintaks modern | Rhino (perilaku lama, tidak berubah) |
+
+Token modern di dalam string/komentar tidak memicu pindah engine.
+
+### 0.2 Yang didukung di QuickJS
+
+- Sintaks ES2025 hampir penuh: `async`/`await`, `class`, spread/rest,
+  destructuring, optional chaining, template literal, generator, `Promise`.
+- `async function main(...)` dan handler tombol `async` — hasil Promise
+  di-await engine; nilai return menjadi hasil eksekusi (objek/array
+  di-JSON-kan). Skrip tanpa `main` mengembalikan nilai ekspresi terakhir.
+- ES Modules: `import`/`export` + top-level await. Yang bisa diimpor saat
+  ini hanya **builtin shim** (`crypto`, `buffer`, `url`, `util`, `http`,
+  `https`, `events`, `path`, `querystring`, `assert`, `timers`, `process`,
+  dengan atau tanpa awalan `node:`), contoh
+  `import { createHash } from "crypto";`. Di dalam paket ZIP, impor file
+  relatif (`import x from "./lib/x.js"`) juga tersedia (Bab 9). Hasil skrip modul
+  dikirim lewat `returns(nilai)` atau return `main`.
+- Global modern: `console.log/info/warn/error` (ke log Canvas),
+  `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/`setImmediate`,
+  `queueMicrotask`, `atob`/`btoa`, `TextEncoder`/`TextDecoder`, `URL`,
+  `URLSearchParams`, `Buffer` (di atas `Uint8Array`: `from`/`alloc`/`concat`,
+  `toString('base64'|'hex'|'utf8')`), `process` (`env`, `nextTick`, `argv`),
+  `crypto.randomUUID()` / `crypto.getRandomValues()`.
+- `require()` CommonJS untuk builtin yang sama: `crypto`
+  (`createHash`/`createHmac`/`randomBytes`/`randomUUID`), `https`/`http`
+  (`request`/`get` gaya callback di atas OkHttp), `buffer`, `url`, `util`
+  (`format`/`promisify`/`inspect`), `events`, `path`, `querystring`,
+  `assert`, `timers`, `net` (socket TCP, Bab 14), `zlib`
+  (`zstdCompressSync`/`zstdDecompressSync`/`inflateSync`/`deflateSync`,
+  Bab 14). Ini **shim, bukan Node.js penuh**: tidak ada `fs`,
+  `child_process`, atau paket npm. Di dalam paket ZIP,
+  `require('./lib/x')` membaca file paket (Bab 9.3).
+- Semua API RoCat yang sama seperti Rhino: `RoCatUI.*`, `RoCat.render`,
+  `RoCatDOM`, `RoCatPage`, `RoCatBrowser`/`page`, `RoCat.settings`,
+  `RoCat.storage`, `RoCat.saveHistory`/`clearHistory`/`openSettings`.
+  Tambahan: `pageAsync.*` dan `RoCatPageAsync.*` — versi Promise dari API
+  page yang **terserialisasi** (antre satu-satu), aman dipakai dengan
+  `Promise.all` tanpa rebutan satu WebView.
+
+### 0.3 fetch sinkron vs fetchAsync
+
+`fetch()` tetap **sinkron** seperti di Rhino (mengembalikan Response
+langsung: `status`, `statusText`, `ok`, `url`, `body`, `error`, `headers`,
+`text()`, `json()`) agar skrip lama tidak patah. Skrip modern sebaiknya
+memakai `fetchAsync(url, options)` yang mengembalikan Promise dengan bentuk
+Response yang sama:
+
+```javascript
+async function main() {
+    const res = await fetchAsync("https://example.com/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: { q: "anime" }   // objek otomatis di-JSON-kan
+    });
+    return res.json();
+}
+```
+
+Kontrak header/cookie Response:
+
+- `headers` adalah plain object. Header respons multi-nilai digabung
+  menjadi satu string `"a, b"` — termasuk **semua** `set-cookie` (mis.
+  `XSRF-TOKEN=...; Path=/, session=...; Path=/`). Script yang butuh
+  cookie per nama memecah string itu sendiri (koma hanya pemisah bila
+  diikuti pola `nama=`, agar koma di `Expires=` tidak memecah cookie).
+- Tanpa header `Cookie` manual, cookie jar bersama WebView terpasang
+  otomatis. Bila script mengirim header `Cookie` manual, host
+  menggabungkannya dengan cookie jar untuk URL itu (per hop redirect):
+  cookie jar mengisi nama yang tidak dikirim script, nilai manual menang
+  per nama. Jadi header manual parsial tidak lagi menekan cookie sesi
+  yang hanya ada di jar (termasuk yang diset pada hop redirect).
+- Kegagalan jaringan tidak melempar: Response datang dengan `status: 0`
+  dan field `error` berisi sebabnya. Script wajib mengecek
+  `res.error`/`res.status === 0` sebelum mem-parse `body`.
+- `options.timeoutMs` (fetch/fetchAsync): batas waktu per request yang
+  ditegakkan host (request OkHttp dibatalkan, Response `status: 0`,
+  `error: "timeout after Nms"`). Pakai ini untuk provider yang bisa
+  menggantung — `Promise.race` dengan `setTimeout` saja tidak memutus
+  `fetchAsync` yang menggantung.
+
+### 0.4 Watchdog engine modern
+
+- Batas CPU: eksekusi JS murni terus-menerus tanpa menyerahkan kontrol
+  (tanpa `await`, timer, fetch, atau panggilan host lain) diinterupsi
+  setelah ±30 detik — `while(true){}` tidak menggantung app.
+- Menunggu `fetchAsync`, `setTimeout`, polling OTP, atau operasi `page`
+  **tidak** dihitung sebagai CPU, jadi task panjang yang menunggu tetap
+  hidup. Batas keseluruhan task (wall-clock) 30 menit.
+- Batas memori runtime 128 MB. Error JS dilaporkan dengan `file:line`
+  bila tersedia dan tidak pernah menutup app.
 
 ---
 
@@ -152,13 +266,31 @@ Jika skrip memanggil `addInput` berulang untuk `id` sama, nilai input lama **dip
 dan hanya hint yang disegarkan. Saat tombol ditekan, semua input yang **tidak kosong**
 dikumpulkan menjadi satu objek `{ id: value }`.
 
-#### `RoCatUI.addButton(label, functionName)`
+#### `RoCatUI.addButton(label, functionName, options?)`
 Menambahkan tombol. Saat ditekan, aplikasi memanggil fungsi bernama `functionName`
 dan meneruskan semua input sebagai **satu argumen objek**.
 
+`options` opsional mengatur gaya tombol (juga bisa string variant saja, mis.
+`RoCatUI.addButton("Hapus", "onDelete", "destructive")`):
+
+| Field | Nilai | Default | Deskripsi |
+|-------|-------|---------|-----------|
+| `variant` | `primary` \| `tonal` \| `secondary` \| `outlined` \| `text` \| `destructive` \| `destructive-outlined` | `primary` | Hierarki aksi: `primary` = aksi utama (filled), `tonal` = aksi sekunder, `outlined`/`secondary` = garis tepi, `text` = aksi senyap, `destructive` = merah filled (tidak bisa dibatalkan), `destructive-outlined` = merah garis tepi (berbahaya tapi bisa dibalik, mis. logout). |
+| `icon` | `add` \| `login` \| `logout` \| `play` \| `refresh` \| `swap` \| `share` \| `settings` \| `search` \| `download` \| `back` \| `delete` \| `check` \| `edit` \| `home` \| `info` \| `warning` \| `close` \| `task` \| `send` \| `key` \| `account` | — (tanpa ikon) | Ikon Material vektor di kiri label. Nama di luar daftar diabaikan (tanpa ikon). |
+| `width` | `auto` \| `full` \| `half` | `auto` | `auto` = selebar label (perilaku lama, kini rata kiri), `full` = selebar layar, `half` = setengah layar — dua tombol `half` berurutan tampil sebaris. |
+
+Nilai `variant`/`icon`/`width` yang tidak dikenal tidak error: jatuh ke default
+(`primary` / tanpa ikon / `auto`). Skrip lama tanpa `options` tetap tampil seperti
+sebelumnya (tombol `primary` selebar label), hanya rata kiri bukan rata kanan.
+Di dalam layout `row`/`grid`, tombol selalu mengisi selnya (`width` diabaikan).
+
 ```javascript
 RoCatUI.addInput("video_url", "Tempel URL video...");
-RoCatUI.addButton("Ekstrak", "onExtract");
+RoCatUI.addButton("Ekstrak", "onExtract", { variant: "primary", icon: "play", width: "full" });
+RoCatUI.addButton("Login", "onLogin", { variant: "tonal", icon: "login", width: "half" });
+RoCatUI.addButton("Ganti Akun", "onSwitch", { variant: "tonal", icon: "swap", width: "half" });
+RoCatUI.addButton("Logout", "onLogout", { variant: "destructive-outlined", icon: "logout", width: "half" });
+RoCatUI.addButton("Muat Ulang", "onLaunch", { variant: "text", icon: "refresh", width: "full" });
 
 // definisi handler → menerima objek input
 function onExtract(inputs) {
@@ -362,7 +494,7 @@ kunci `type` (+ field sesuai tipe). Deskriptor yang salah/null diabaikan tanpa e
 |--------|-------------------|---------------------------|
 | `"clear"` / `"reset"` | — | `RoCatUI.clear()` |
 | `"input"` | `id`, `hint` | `RoCatUI.addInput(id, hint)` |
-| `"button"` | `label`, `fn` (alias `function`/`onClick`) | `RoCatUI.addButton(label, fn)` |
+| `"button"` | `label`, `fn` (alias `function`/`onClick`), `variant`, `icon`, `width` | `RoCatUI.addButton(label, fn, { variant, icon, width })` |
 | `"image"` | `url` (alias `src`), `title`, `download`, `headers` | `RoCatUI.addImage(url, title, download, headers)` |
 | `"video"` | `url`, `title`, `hls`, `download`, `headers` | `RoCatUI.addVideo(url, title, hls, download, headers)` |
 | `"audio"` | `url`, `title`, `download`, `headers` | `RoCatUI.addAudio(url, title, download, headers)` |
@@ -1266,3 +1398,307 @@ Layout deklaratif mendukung `margin`, `spacing`, dan `align` pada `type: "layout
 Storage persisten per skrip tersedia melalui `RoCat.storage.set(key,value)`, `get(key)`, `remove(key)`, dan `clear()`. Data tidak bercampur antar skrip dan cocok untuk bookmark serta progress chapter.
 
 Template referensi lengkap tersedia di `templates/komik-reader-template.js`. Template ini menggunakan ES5/Rhino 1.7.15 dan mempertahankan pola callback sinkron untuk kompatibilitas skrip lama.
+
+---
+
+## 9. Paket Script ZIP (`.zip` / `.rocat`)
+
+Script multi-file dibungkus sebagai paket ZIP dengan `manifest.json` di root
+(satu folder pembungkus ditoleransi). Paket selalu berjalan di **QuickJS**.
+Contoh resmi: `scripts/manus-ai/` di repo, hasil build-nya
+`scripts/manus-ai.zip` (rebuild: `node scripts/build-manus-zip.mjs`).
+
+```
+manus-ai.zip
+├─ manifest.json
+├─ main.js            (entry, handler UI global)
+├─ lib/*.js           (modul CommonJS/ESM)
+└─ assets/icon.svg
+```
+
+### 9.1 `manifest.json`
+
+```json
+{
+  "id": "manus-ai",
+  "name": "Manus AI",
+  "version": "1.0.0",
+  "description": "...",
+  "author": "...",
+  "icon": "assets/icon.svg",
+  "entry": "main.js",
+  "engine": "quickjs",
+  "permissions": {
+    "domains": ["manus.im", "api.manus.im"],
+    "browser": true,
+    "storage": true,
+    "tcp": true,
+    "tcpHosts": ["example.com"]
+  }
+}
+```
+
+- `id` wajib, pola `[a-z0-9][a-z0-9._-]*`; `name` dan `version` wajib.
+- `entry` opsional (default `main.js`), wajib file `.js` yang ada di paket.
+- `icon` boleh file gambar terbundel (jadi data URI) atau URL http(s).
+- `engine: "rhino"` ditolak saat impor — paket hanya QuickJS.
+- Validasi impor: anti zip-slip/path absolut, total ≤10 MB, ≤200 file,
+  ≤2 MB/file, ekstensi yang diizinkan
+  `js/mjs/json/txt/md/html/css/svg/png/jpg/jpeg/webp/gif` (file
+  executable/native ditolak). File teks wajib UTF-8 valid.
+
+### 9.2 Impor, update, hapus
+
+Impor dari pemilih file (`.zip`/`.rocat`) atau URL yang berakhiran
+`.zip`/`.rocat` (atau content-type zip). Daftar script menandai paket
+dengan chip `Package • N files`. Impor ulang `id` yang sama = update:
+file diganti total, status enabled serta settings/storage/secure storage
+per script **dipertahankan**. Hapus paket mengikuti perilaku hapus script
+yang ada (record + settings/history ikut terhapus dari daftar script).
+
+### 9.3 Modul relatif
+
+Di dalam paket, `require` dan `import` relatif membaca file paket saja —
+tidak bisa keluar paket:
+
+```javascript
+const api = require("./lib/manus-api.js");   // .js/.json/index.js otomatis
+const cfg = require("./config.json");        // JSON → objek
+import helper from "./lib/helper.js";        // ESM relatif juga bisa
+import data from "./data.json" with { type: "json" };
+```
+
+Cache modul per run (exports yang sama), `module.exports`/`exports`,
+`__dirname`/`__filename` tersedia. Builtin shim (`crypto`, `https`, dll)
+tetap jalan. Handler `onLaunch`/tombol dari entry terpanggil seperti
+script tunggal, termasuk gaya `module.exports = { onLaunch }`.
+
+### 9.4 Izin domain
+
+`permissions.domains` ditegakkan untuk `fetch`/`fetchAsync` (termasuk
+shim `http`/`https`, termasuk setiap hop redirect) dan navigasi
+`page.goto`/`RoCat.browser.open`. Entri `manus.im` mengizinkan host itu
+dan subdomainnya; `*.cdn.example.com` hanya subdomain. Host di luar
+daftar ditolak dengan error yang menyebut host + izin manifest. Script
+tunggal tanpa manifest tidak berubah perilakunya. Izin `browser`/`storage`
+saat ini deklaratif (belum ditegakkan). Izin TCP (`permissions.tcp` +
+opsional `permissions.tcpHosts`) ditegakkan untuk `RoCat.tcp` dan shim
+`net` — lihat Bab 14.
+
+---
+
+## 10. Browser Terlihat — `RoCat.browser` (captcha/login manual)
+
+`page.*` tetap headless. Untuk langkah yang butuh manusia (captcha,
+login, verifikasi HP), tampilkan WebView **yang sama** (cookie/session
+konsisten dengan `page.*` dan `fetch`):
+
+```javascript
+async function login() {
+    const browser = await RoCat.browser.open("https://manus.im/login");
+    await browser.fill('input[type="email"]', email);
+    await browser.fill('input[type="password"]', password);
+    await browser.click('button[type="submit"]');
+    // Captcha muncul? User menyelesaikannya di overlay, lalu tekan Selesai.
+    const hasil = await browser.waitForUser(5 * 60 * 1000); // "done"|"cancelled"|"timeout"
+    const cookies = await browser.cookies(); // [{name,value,domain,path,url}]
+    await browser.hide();
+}
+```
+
+- Metode browser (semua async): `goto`, `fill`, `type`, `click`,
+  `evaluate(jsString)`, `cookies`, `waitForSelector(sel, ms)`,
+  `waitForUrl(pattern, ms)` (substring atau pola RegExp), `url`,
+  `screenshot`, `show`, `hide`, `isVisible`, `waitForUser(ms)`,
+  `lastUserWaitOutcome`, `close`.
+  `fill`/`click`/`waitFor*` resolve `boolean` (timeout = `false`).
+- `RoCat.browser.open(url, { show: false })` menavigasi **di latar**
+  (headless, tanpa popup overlay) — pakai ini untuk alur otomatis, lalu
+  `browser.show()` hanya bila tantangan (captcha/Cloudflare/verifikasi
+  HP) benar-benar muncul. Tanpa opsi, `open(url)` tetap perilaku lama:
+  overlay ditampilkan dulu, baru navigasi.
+- Pola popup yang menutup sendiri: setelah `show()`, script mem-poll
+  probe tantangan lewat `evaluate` selagi overlay tampil; begitu lolos,
+  script memanggil `hide()` sendiri dan alur lanjut otomatis — user
+  tidak perlu menekan Selesai. Jangan pakai `waitForUser` untuk pola
+  ini: ia memarkir queue `pageAsync` terserialisasi sehingga poll
+  `evaluate` tidak bisa jalan bersamanya. Sebagai gantinya poll
+  `browser.lastUserWaitOutcome()` (juga di `RoCat.browser`) yang resolve
+  `{ seq, outcome, atMs }`: `outcome` = `"done"` (Selesai) /
+  `"cancelled"` (Batalkan tunggu / run dibatalkan) / `""` (belum ada
+  outcome untuk popup saat ini). Menampilkan overlay membersihkan
+  outcome lama; `seq` terus naik di setiap outcome baru, jadi bandingkan
+  `seq` untuk membedakan outcome baru dari yang lama. Tombol
+  Selesai/Batalkan tunggu tetap fallback manual. `browser.isVisible()`
+  resolve boolean apakah overlay sedang tampil.
+- `page.show()`/`page.hide()`/`page.isVisible()`/`page.waitForUser(ms)`/
+  `page.lastUserWaitOutcome()` versi sinkron (outcome berupa objek
+  `{seq, outcome, atMs}`), dan `pageAsync.*` versi Promise-nya.
+- Overlay Canvas menampilkan judul+URL dan tombol **Selesai**/**Batalkan
+  tunggu** yang menyelesaikan `waitForUser` dan mencatat outcome di atas.
+  `waitForUser` otomatis menampilkan overlay dan menyembunyikannya lagi
+  sebelum return.
+- Tombol **Batal** di Canvas membatalkan run yang sedang berjalan
+  (termasuk penantian `waitForUser`); log progress tetap terlihat.
+- Batas jujur: cookie jar WebView/OkHttp **bersama app-wide**, bukan
+  per-script. Login manual di overlay langsung dipakai `fetch()`, dan
+  script lain bisa melihat cookie URL halaman aktif lewat `cookies()`.
+  Kredensial yang disimpan script terenkripsi per script (Bab 11), dan
+  paket dibatasi izin domainnya (Bab 9.4), tapi tidak ada partisi cookie
+  per script.
+
+---
+
+## 11. Storage Terenkripsi — `RoCat.secureStorage`
+
+Untuk session cookie, password, dan rahasia lain:
+
+```javascript
+RoCat.secureStorage.set("manus:account:1", JSON.stringify({ cookie }));
+const raw = RoCat.secureStorage.get("manus:account:1"); // string | null
+RoCat.secureStorage.remove("manus:account:1");
+RoCat.secureStorage.clear();
+```
+
+Nilai dienkripsi AES-256-GCM dengan kunci Android Keystore, IV acak per
+nilai, dan AAD terikat `scriptId + key` (nilai tidak bisa dipindah antar
+script/key). Di disk hanya tersimpan `v1:<base64 IV>:<base64 ciphertext>`;
+plaintext tidak pernah ke disk/log. Nilai rusak/tertamper mengembalikan
+`null`, bukan crash. Secure storage bertahan saat settings di-reset dan
+hanya hilang saat script dihapus atau `clear()` dipanggil. Untuk data
+non-rahasia tetap pakai `RoCat.storage` biasa.
+
+---
+
+## 12. Log Error & Diagnostik
+
+Error run script, kegagalan fetch/provider, dan crash dicatat ke file log
+di `Android/data/app.rocat/files/logs/rocat-error.log` (rotasi 512 KB,
+maks 2 berkas, tanpa izin storage). Nilai cookie/token/password/OTP
+diredaksi sebelum ditulis. Lihat/salin/hapus log dari **Settings →
+Tentang & Log Error** (di sana juga terlihat versi aplikasi dan path
+persisnya).
+
+Script bisa ikut mencatat diagnostik terstruktur:
+
+```javascript
+RoCat.diagnostic("TempMail", { host: "temp-mail.id", status: 200, outcome: "response" });
+```
+
+Jangan pernah memasukkan nilai cookie/token/password/OTP ke event —
+cukup nama cookie, host, status, dan sebab.
+
+---
+
+## 13. Contoh Resmi: Paket Manus AI
+
+`scripts/manus-ai.zip` adalah paket contoh lengkap (sumber di
+`scripts/manus-ai/`, panduan rinci di README paketnya):
+
+1. Impor `manus-ai.zip` lewat layar tambah script (file), lalu buka
+   script-nya di Canvas.
+2. **Buat Akun**: inbox tempmail (TempMail.id → generator.email),
+   password kuat acak, signup Manus di browser terlihat dengan autofill;
+   captcha kamu selesaikan manual, OTP tempmail dipolling dan diisi
+   otomatis. Bila verifikasi nomor HP muncul, script berhenti dan
+   menyerahkan WebView ke kamu — tidak ada bypass captcha/HP.
+3. **Login**: email+password, tempel cookie/`session_id`, atau manual
+   di WebView. **Dashboard** menampilkan kredit, model, dan task
+   terakhir dari API `api.manus.im`.
+4. **Buat Task**: prompt diisi lewat otomasi UI Manus, hasil dipantau
+   lewat API sampai selesai, file hasil bisa diunduh.
+5. **Ganti Akun** multi-akun (rahasia hanya di `secureStorage`),
+   cooldown buat akun 1x/jam yang hanya dicatat setelah akun benar-benar
+   tercipta, dan **Ekspor Session** berkode pairing ber-passphrase
+   (format `rocat.manus.session` v1) untuk diimpor roccky_bot nanti —
+   password tidak ikut diekspor.
+
+Batas jujur: selector halaman signup/login/task Manus bisa berubah
+(script memakai multi-kandidat + error spesifik + screenshot saat
+gagal), domain tempmail bisa ditolak Manus (fallback provider sekali),
+dan inbox generator.email bersifat publik — jangan pakai akun hasil
+buatannya untuk hal penting.
+
+---
+
+## 14. TCP & Kompresi — `RoCat.tcp`, `RoCat.zlib`, shim `net`/`zlib`
+
+Untuk protokol biner di atas socket mentah (mis. server game yang memberi
+host zone saat runtime) dan kompresi zstd/zlib. `RoCat.tcp` dan shim
+`net`/`zlib` hanya ada di **QuickJS**; `RoCat.zlib` juga tersedia di Rhino.
+
+### 14.1 Izin manifest
+
+TCP bersifat **opt-in**: paket wajib menyatakan `permissions.tcp: true`.
+Script tunggal tanpa manifest dan paket tanpa field itu ditolak dengan
+error yang menyebut field yang kurang.
+
+```json
+"permissions": { "tcp": true }
+```
+
+Tanpa `tcpHosts`, host mana pun boleh dihubungi — perlu untuk host yang
+baru diketahui saat runtime (mis. zone server dari respons server).
+Bila `permissions.tcpHosts: ["example.com", "*.cdn.example.com"]` ada,
+target dibatasi ke daftar itu dengan aturan subdomain yang sama seperti
+`permissions.domains` (entri IP literal juga boleh). `tcpHosts` tanpa
+`tcp: true` tidak memberi izin. Setiap percobaan connect yang diizinkan
+dicatat di log diagnostik (host+port saja, tanpa payload). Guard domain
+`fetch` tidak berubah dan tidak berlaku untuk TCP.
+
+### 14.2 `RoCat.tcp` (Promise, payload base64)
+
+```javascript
+const sock = await RoCat.tcp.connect(host, port, { timeoutMs: 10000 });
+await sock.write(Buffer.from(packet).toString("base64"));
+const chunk = await sock.read({ timeoutMs: 5000, maxBytes: 65536 });
+// chunk: string base64 (maks maxBytes, default 64 KiB), atau null saat EOF.
+// Timeout read -> Promise reject dengan Error yang menyebut peer+timeout.
+// timeoutMs dihilangkan/0 pada read = tunggu tanpa batas (tetap dibatasi
+// wall-clock run dan penutupan socket saat run selesai/dibatalkan).
+sock.isOpen(); // boolean (false setelah close/EOF)
+sock.close();
+```
+
+Framing paket adalah tugas script, sama seperti Node `net`: satu `read`
+bisa mengembalikan potongan lebih kecil dari satu paket logis. Semua
+socket ditutup otomatis saat run selesai, timeout watchdog, atau user
+menekan Batal.
+
+### 14.3 `RoCat.zlib` (sinkron, base64)
+
+```javascript
+const compressed = RoCat.zlib.zstdCompress(base64);
+const original = RoCat.zlib.zstdDecompress(compressed);
+const deflated = RoCat.zlib.deflate(base64);   // format zlib (RFC 1950),
+const inflated = RoCat.zlib.inflate(deflated); // sama seperti Node
+```
+
+Data rusak/terpotong melempar `Error` yang menyebut operasinya. Output
+dibatasi default 16 MiB (anti zip-bomb); opsi
+`{ maxOutputLength: bytes }` sebagai argumen kedua mengubah batas itu
+(maksimum keras 64 MiB).
+
+### 14.4 Shim `net` dan `zlib` (gaya Node)
+
+```javascript
+const net = require("net");          // atau "node:net"; ESM import juga bisa
+const zlib = require("node:zlib");   // import net from "node:net" juga bisa
+
+const client = net.connect({ host, port }, () => client.write(packet));
+client.on("data", (buf) => { /* buf: Buffer */ });
+client.on("error", (err) => { /* lalu event "close" */ });
+client.on("end", () => {});          // EOF dari peer
+client.on("close", (hadError) => {});
+client.write(Buffer.from([1, 2, 3])); // Buffer | Uint8Array | string, cb opsional
+client.end();                        // half-close: FIN terkirim, respons akhir masih bisa masuk
+client.destroy();                    // tutup paksa, hentikan read-loop
+client.setNoDelay(true);             // no-op (TCP_NODELAY selalu aktif)
+
+const out = zlib.zstdDecompressSync(zlib.zstdCompressSync(buf));
+const raw = zlib.inflateSync(zlib.deflateSync(buf), { maxOutputLength: 1024 * 1024 });
+```
+
+`net.connect(port, host, cb)` juga didukung. Buffer shim mendukung helper
+protokol biner: `readUInt32BE/LE`, `readUInt16BE/LE`, `writeUInt32BE/LE`,
+`subarray`/`slice`, `equals`, `indexOf`, `concat`, `toString("base64"|"hex")`.

@@ -1,3 +1,32 @@
+# Status implementasi (engine upgrade QuickJS + paket ZIP + Manus)
+
+Sudah terpenuhi oleh upgrade engine dual-engine (Rhino legacy + QuickJS modern):
+
+- Deteksi mode otomatis berbasis sintaks modern + override `// @engine quickjs|rhino`
+  (pengganti `// @mode` di bawah; `@mode` belum diimplementasikan).
+- Sintaks modern penuh di QuickJS: async/await, class, optional chaining,
+  ES Modules + top-level await (impor builtin shim + file relatif paket ZIP).
+- Paket script ZIP multi-file: manifest, impor file/URL, require/import
+  relatif, izin domain ditegakkan (DOCS_SCRIPTING.md Bab 9).
+- Browser terlihat `RoCat.browser.open` + waitForUser (captcha/login manual),
+  cancel run di Canvas, `RoCat.secureStorage` AES-GCM Keystore (Bab 10-11).
+- Paket contoh resmi Manus AI: `scripts/manus-ai/` + `scripts/manus-ai.zip`
+  (tempmail signup/login, dashboard, task, multi-akun, ekspor session).
+- Shim Node builtin: `require('crypto'|'https'|'http'|'buffer'|'url'|'util'|...)`,
+  `Buffer`, `URL`, `console`, timer, `process.nextTick`. Ini shim, bukan Node penuh.
+- Watchdog CPU terpisah dari penantian async + batas wall-clock + memori.
+- Dokumentasi engine modern di `DOCS_SCRIPTING.md` Bab 0.
+
+Belum terpenuhi (tahap berikutnya):
+
+- Exec tab khusus + input history Exec.
+- Header/footer canvas + penempatan tombol (`RoCatUI.setHeader/setFooter`).
+- Contoh Exec `rudder.chat`.
+- Tes live di perangkat: signup/login/task Manus asli, overlay WebView,
+  Keystore (menunggu tes HP user).
+
+---
+
 Read "DOCS_SCRIPTING.md" first and inspect the existing implementation before making changes.
 
 Goal

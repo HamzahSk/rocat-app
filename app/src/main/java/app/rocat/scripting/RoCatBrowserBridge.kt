@@ -97,4 +97,21 @@ class RoCatBrowserBridge(private val manager: HeadlessWebViewManager) : ScriptBr
 
     override fun clearCookies(): Boolean =
         runCatching { manager.clearCookies() }.getOrDefault(false)
+
+    // --- Visible WebView (same WebView, overlay; no reload) ---
+
+    override fun show(): Boolean =
+        runCatching { manager.show() }.getOrDefault(false)
+
+    override fun hide(): Boolean =
+        runCatching { manager.hide() }.getOrDefault(false)
+
+    override fun isVisible(): Boolean =
+        runCatching { manager.isVisible() }.getOrDefault(false)
+
+    override fun waitForUser(timeoutMs: Long): String =
+        runCatching { manager.waitForUser(timeoutMs) }.getOrDefault("timeout")
+
+    override fun lastUserWaitOutcome(): String =
+        runCatching { manager.lastUserWaitOutcome() }.getOrDefault("")
 }

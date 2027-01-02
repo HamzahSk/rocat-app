@@ -1,6 +1,7 @@
 package app.rocat.scripting.rhino
 
 import app.rocat.scripting.api.ScriptBrowserBridge
+import app.rocat.scripting.api.ScriptSettingsBridge
 import app.rocat.scripting.api.ScriptResult
 import app.rocat.scripting.api.model.DefaultScriptEnvironment
 import app.rocat.scripting.api.model.Script
@@ -90,6 +91,29 @@ class RoCatPageBridgeTest {
         override fun close() {
             calls += "close"
         }
+
+        private var visible = false
+
+        override fun show(): Boolean { calls += "show"; visible = true; return true }
+        override fun hide(): Boolean { calls += "hide"; visible = false; return true }
+        override fun isVisible(): Boolean = visible
+        override fun waitForUser(timeoutMs: Long): String {
+            calls += "waitForUser:$timeoutMs"
+            visible = false
+            return "done"
+        }
+        override fun lastUserWaitOutcome(): String {
+            calls += "lastUserWaitOutcome"
+            return "{\"seq\":1,\"outcome\":\"done\",\"atMs\":1730000000000}"
+        }
+    }
+
+    private class FakeSettings : ScriptSettingsBridge {
+        val secure = mutableMapOf<String, String>()
+        override fun secureSet(key: String, value: String) { secure[key] = value }
+        override fun secureGet(key: String): String? = secure[key]
+        override fun secureRemove(key: String) { secure.remove(key) }
+        override fun secureClear() { secure.clear() }
     }
 
     @Test
@@ -273,5 +297,40 @@ class RoCatPageBridgeTest {
             ),
             browser.calls.filterNot { it.startsWith("eval:") },
         )
+    }
+
+    @Test
+    fun `visible page show hide waitForUser and secure storage`() = runBlocking {
+        val browser = FakeBrowser()
+        val settings = FakeSettings()
+        val env = DefaultScriptEnvironment(
+            fetchImpl = { _, _, _, _ -> app.rocat.scripting.api.FetchResult(200, emptyMap(), "") },
+            browser = browser,
+            settings = settings,
+        )
+        val source = """
+            function main() {
+                var shown = page.show();
+                var visible = RoCatPage.isVisible();
+                var waited = page.waitForUser(4321);
+                var outcome = page.lastUserWaitOutcome();
+                var hidden = page.hide();
+                var missing = RoCat.secureStorage.get("token");
+                RoCat.secureStorage.set("token", "s3cret");
+                var got = RoCat.secureStorage.get("token");
+                RoCat.secureStorage.remove("token");
+                return [shown, visible, waited, outcome.seq + ":" + outcome.outcome,
+                    hidden, String(missing), got,
+                    String(RoCat.secureStorage.get("token"))].join("|");
+            }
+        """.trimIndent()
+        val result = engine.execute(script(source), env)
+        assertEquals(
+            ScriptResult.Success("true|true|done|1:done|true|null|s3cret|null"),
+            result,
+        )
+        assertTrue(browser.calls.contains("waitForUser:4321"))
+        assertTrue(browser.calls.contains("lastUserWaitOutcome"))
+        assertTrue(settings.secure.isEmpty())
     }
 }

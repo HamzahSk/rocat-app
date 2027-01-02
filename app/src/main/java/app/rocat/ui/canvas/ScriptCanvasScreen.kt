@@ -5,6 +5,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,12 +28,32 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Assignment
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +61,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,10 +84,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.FrameLayout
+import app.rocat.scripting.VisibleBrowserState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.rocat.i18n.StringKey
 import app.rocat.i18n.stringResource
@@ -106,6 +134,7 @@ fun ScriptCanvasScreen(
         factory = remember(scriptId, context) { ScriptCanvasViewModel.Factory(scriptId, context) },
     )
     val state by canvasViewModel.state.collectAsState()
+    val browserState by canvasViewModel.browserState.collectAsState()
     val components = canvasViewModel.uiComponents
 
     LaunchedEffect(canvasViewModel.openSettingsRequest.value) {
@@ -113,15 +142,39 @@ fun ScriptCanvasScreen(
     }
 
     Scaffold(
+        // The TopAppBar applies the status-bar inset itself; the Scaffold
+        // must not add system-bar insets a second time (that doubled inset
+        // was the big empty gap above the header). Bottom clearance comes
+        // from the LazyColumn content padding.
+        contentWindowInsets = WindowInsets(0.dp, 0.dp, 0.dp, 0.dp),
         topBar = {
             TopAppBar(
-                title = { Text(state.script?.name ?: stringResource(StringKey.script)) },
+                title = {
+                    Text(
+                        state.script?.name ?: stringResource(StringKey.script),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(StringKey.back))
                     }
                 },
                 actions = {
+                    // The single cancel affordance for a run (the Output card
+                    // and the browser overlay deliberately have none — the
+                    // top bar stays visible over both). While the job is
+                    // still unwinding it reads Membatalkan… and is disabled,
+                    // instead of pretending the run already stopped.
+                    when {
+                        state.cancelling -> TextButton(onClick = {}, enabled = false) {
+                            Text("Membatalkan…")
+                        }
+                        state.executing -> TextButton(onClick = canvasViewModel::cancelRun) {
+                            Text("Batal")
+                        }
+                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Filled.Settings, contentDescription = stringResource(StringKey.scriptSettings))
                     }
@@ -132,24 +185,25 @@ fun ScriptCanvasScreen(
             )
         },
     ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         when {
             !state.loaded -> Box(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator()
             }
 
             state.script == null -> Box(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(stringResource(StringKey.scriptNotFound), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
             else -> LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
-                contentPadding = PaddingValues(bottom = 24.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
             ) {
                 if (components.isEmpty() && state.output.isEmpty() && !state.executing) {
                     item(key = "hint") {
@@ -163,38 +217,160 @@ fun ScriptCanvasScreen(
                     }
                 }
 
-                itemsIndexed(components, key = { index, _ -> index }) { _, component ->
+                // Two consecutive `width: "half"` buttons share one row;
+                // everything else is a full-width row of its own.
+                itemsIndexed(chunkHalfButtons(components), key = { index, _ -> index }) { _, row ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .animateItem()
                             .animateContentSize(),
                     ) {
-                        RenderComponent(
-                            component = component,
-                            executing = state.executing,
-                            executingFunction = state.executingFunction,
-                            folder = canvasViewModel::scrapeFolder,
-                            onFieldValue = canvasViewModel::updateFieldValue,
-                            onChecked = canvasViewModel::updateChecked,
-                            onNumberStep = canvasViewModel::stepNumber,
-                            onButton = canvasViewModel::onScriptButton,
-                            onGridItem = canvasViewModel::onGridItemClick,
-                            onLoadHistory = canvasViewModel::loadHistory,
-                            onClearHistory = canvasViewModel::clearHistory,
-                            historyFor = { canvasViewModel.historyState[it] },
-                        )
-                        if (component !is ScriptUIComponent.Image || !component.seamless) {
-                            Spacer(Modifier.height(4.dp))
+                        if (row.size == 2) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                row.forEach { component ->
+                                    RenderComponent(
+                                        component = component,
+                                        executing = state.executing,
+                                        executingFunction = state.executingFunction,
+                                        folder = canvasViewModel::scrapeFolder,
+                                        onFieldValue = canvasViewModel::updateFieldValue,
+                                        onChecked = canvasViewModel::updateChecked,
+                                        onNumberStep = canvasViewModel::stepNumber,
+                                        onButton = canvasViewModel::onScriptButton,
+                                        onGridItem = canvasViewModel::onGridItemClick,
+                                        onLoadHistory = canvasViewModel::loadHistory,
+                                        onClearHistory = canvasViewModel::clearHistory,
+                                        historyFor = { canvasViewModel.historyState[it] },
+                                        buttonModifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        } else {
+                            val component = row.single()
+                            RenderComponent(
+                                component = component,
+                                executing = state.executing,
+                                executingFunction = state.executingFunction,
+                                folder = canvasViewModel::scrapeFolder,
+                                onFieldValue = canvasViewModel::updateFieldValue,
+                                onChecked = canvasViewModel::updateChecked,
+                                onNumberStep = canvasViewModel::stepNumber,
+                                onButton = canvasViewModel::onScriptButton,
+                                onGridItem = canvasViewModel::onGridItemClick,
+                                onLoadHistory = canvasViewModel::loadHistory,
+                                onClearHistory = canvasViewModel::clearHistory,
+                                historyFor = { canvasViewModel.historyState[it] },
+                            )
+                        }
+                        val single = row.singleOrNull()
+                        if (single !is ScriptUIComponent.Image || !single.seamless) {
+                            Spacer(Modifier.height(8.dp))
                         }
                     }
                 }
 
                 if (state.executing || state.output.isNotEmpty()) {
                     item(key = "output") {
-                        ConsoleOutput(log = state.output, executing = state.executing)
+                        ConsoleOutput(
+                            log = state.output,
+                            executing = state.executing,
+                            cancelling = state.cancelling,
+                        )
                     }
                 }
+            }
+        }
+
+        // Visible browser overlay: the SAME WebView the headless page.*
+        // drives, reparented here (no reload) while the script shows it —
+        // e.g. for a captcha or manual login during waitForUser.
+        if (browserState.visible) {
+            VisibleBrowserOverlay(
+                browserState = browserState,
+                onAttach = canvasViewModel::attachBrowserOverlay,
+                onDetach = canvasViewModel::detachBrowserOverlay,
+                onDone = { canvasViewModel.completeUserWait(true) },
+                onCancelWait = { canvasViewModel.completeUserWait(false) },
+            )
+        }
+        }
+    }
+}
+
+/**
+ * Full-screen overlay hosting the shared script WebView. [AndroidView]
+ * only supplies an empty [FrameLayout] host; the manager reparents its
+ * existing WebView in ([onAttach], idempotent per recomposition) and back
+ * to the headless host on release ([onDetach]) without destroying it, so
+ * page state and cookies survive show/hide. Selesai/Batal resolve a parked
+ * `waitForUser` ("done"/"cancelled") and hide the overlay.
+ */
+@Composable
+private fun VisibleBrowserOverlay(
+    browserState: VisibleBrowserState,
+    onAttach: (FrameLayout) -> Boolean,
+    onDetach: () -> Unit,
+    onDone: () -> Unit,
+    onCancelWait: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    browserState.title.ifBlank { "Browser" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (browserState.url.isNotBlank()) {
+                    Text(
+                        browserState.url,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (browserState.waitingForUser) {
+                    Text(
+                        "Selesaikan di halaman ini, lalu tekan Selesai.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            // No "Batalkan run" here: the top bar's Batal (still visible
+            // above this overlay) is the one run-cancel affordance. The
+            // bottom button only cancels the waitForUser park.
+        }
+        HorizontalDivider()
+        AndroidView(
+            factory = { context -> FrameLayout(context) },
+            update = { host -> onAttach(host) },
+            onRelease = { onDetach() },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedButton(onClick = onCancelWait, modifier = Modifier.weight(1f)) {
+                Text("Batalkan tunggu")
+            }
+            Button(onClick = onDone, modifier = Modifier.weight(1f)) {
+                Text("Selesai")
             }
         }
     }
@@ -215,6 +391,8 @@ private fun RenderComponent(
     onLoadHistory: (String) -> Unit,
     onClearHistory: (String) -> Unit,
     historyFor: (String) -> List<String>?,
+    buttonModifier: Modifier? = null,
+    inRowCell: Boolean = false,
 ) {
     when (component) {
         is ScriptUIComponent.Input -> InputComponent(
@@ -223,10 +401,25 @@ private fun RenderComponent(
         )
 
         is ScriptUIComponent.Button -> ButtonComponent(
-            label = component.label,
-            enabled = !executing || executingFunction == component.functionName,
+            component = component,
+            // Disabled while any run is busy — including the running
+            // handler itself, whose tap used to look accepted (spinner +
+            // enabled) but was silently dropped by the one-run guard.
+            enabled = !executing,
             loading = executing && executingFunction == component.functionName,
             onClick = { onButton(component.functionName) },
+            modifier = when {
+                // Inside a row/grid layout cell the button fills its cell.
+                inRowCell -> Modifier.fillMaxWidth()
+                // Half-width pair: the parent Row already padded + weighted.
+                buttonModifier != null -> buttonModifier
+                component.width == "full" -> Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                // Lone half button (no pair): same width as a paired cell.
+                component.width == "half" -> Modifier.fillMaxWidth(0.5f).padding(start = 16.dp, end = 4.dp)
+                // Legacy default (`auto`): wrap-content, start-aligned
+                // (was right-aligned) so old scripts keep their size.
+                else -> Modifier.padding(horizontal = 16.dp)
+            },
         )
 
         is ScriptUIComponent.Image -> ImagePreviewCard(
@@ -405,30 +598,132 @@ private fun InputComponent(
     )
 }
 
+/**
+ * Groups consecutive `width: "half"` buttons into pairs that share one row;
+ * every other component gets a row of its own. A lone trailing half button
+ * stays half of its row (start-aligned), it does not stretch.
+ */
+private fun chunkHalfButtons(
+    components: List<ScriptUIComponent>,
+): List<List<ScriptUIComponent>> {
+    val rows = mutableListOf<List<ScriptUIComponent>>()
+    var i = 0
+    while (i < components.size) {
+        val current = components[i]
+        val next = components.getOrNull(i + 1)
+        if (current is ScriptUIComponent.Button && current.width == "half" &&
+            next is ScriptUIComponent.Button && next.width == "half"
+        ) {
+            rows += listOf(current, next)
+            i += 2
+        } else {
+            rows += listOf(current)
+            i += 1
+        }
+    }
+    return rows
+}
+
+/** Allowlisted script icon names -> Material vector icons (never emoji). */
+private fun buttonIcon(name: String): ImageVector? = when (name) {
+    "add" -> Icons.Filled.Add
+    "login" -> Icons.AutoMirrored.Filled.Login
+    "logout" -> Icons.AutoMirrored.Filled.Logout
+    "play" -> Icons.Filled.PlayArrow
+    "refresh" -> Icons.Filled.Refresh
+    "swap" -> Icons.Filled.SwapHoriz
+    "share" -> Icons.Filled.Share
+    "settings" -> Icons.Filled.Settings
+    "search" -> Icons.Filled.Search
+    "download" -> Icons.Filled.Download
+    "back" -> Icons.AutoMirrored.Filled.ArrowBack
+    "delete" -> Icons.Filled.Delete
+    "check" -> Icons.Filled.Check
+    "edit" -> Icons.Filled.Edit
+    "home" -> Icons.Filled.Home
+    "info" -> Icons.Filled.Info
+    "warning" -> Icons.Filled.Warning
+    "close" -> Icons.Filled.Close
+    "task" -> Icons.Filled.Assignment
+    "send" -> Icons.AutoMirrored.Filled.Send
+    "key" -> Icons.Filled.VpnKey
+    "account" -> Icons.Filled.AccountCircle
+    else -> null
+}
+
+/**
+ * One script button. Variant hierarchy: `primary` (filled, the one main
+ * action), `tonal` (filled tonal, secondary actions), `secondary`/`outlined`,
+ * `text` (quiet), `destructive` (filled error, irreversible) and
+ * `destructive-outlined` (error outline, reversible danger like logout).
+ * Min height 48dp touch target, 14dp radius, 18dp icon + 8dp gap, all
+ * colours from the Material colour scheme (light/dark consistent).
+ */
 @Composable
 private fun ButtonComponent(
-    label: String,
+    component: ScriptUIComponent.Button,
     enabled: Boolean,
     loading: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.End,
-    ) {
-        Button(onClick = onClick, enabled = enabled) {
-            if (loading) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp))
-            }
-            Text(label, maxLines = 1)
+    val shape = RoundedCornerShape(14.dp)
+    val buttonModifier = modifier.heightIn(min = 48.dp)
+    val icon = if (loading) null else buttonIcon(component.icon)
+    val content: @Composable () -> Unit = {
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+        } else if (icon != null) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
         }
+        Text(component.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    when (component.variant) {
+        "tonal" -> FilledTonalButton(
+            onClick = onClick, enabled = enabled, shape = shape, modifier = buttonModifier,
+        ) { content() }
+        "secondary", "outlined" -> OutlinedButton(
+            onClick = onClick, enabled = enabled, shape = shape, modifier = buttonModifier,
+        ) { content() }
+        "text" -> TextButton(
+            onClick = onClick, enabled = enabled, shape = shape, modifier = buttonModifier,
+        ) { content() }
+        "destructive" -> Button(
+            onClick = onClick,
+            enabled = enabled,
+            shape = shape,
+            modifier = buttonModifier,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+            ),
+        ) { content() }
+        "destructive-outlined" -> OutlinedButton(
+            onClick = onClick,
+            enabled = enabled,
+            shape = shape,
+            modifier = buttonModifier,
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = MaterialTheme.colorScheme.error,
+            ),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+        ) { content() }
+        else -> Button(
+            onClick = onClick, enabled = enabled, shape = shape, modifier = buttonModifier,
+        ) { content() }
     }
 }
 
 @Composable
 private fun LogComponent(text: String) {
     ElevatedCard(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp),
@@ -436,8 +731,8 @@ private fun LogComponent(text: String) {
         Text(
             text = text,
             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         )
     }
 }
@@ -455,6 +750,16 @@ private fun StaticTextComponent(component: ScriptUIComponent.Text) {
     Text(
         text = component.content,
         style = style,
+        fontWeight = if (component.style == "heading" || component.style == "title") {
+            FontWeight.SemiBold
+        } else {
+            null
+        },
+        color = if (component.style == "caption") {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
     )
 }
@@ -678,6 +983,77 @@ private fun AutocompleteComponent(
 
 // ---- Tahap 35: group & layout containers ----
 
+/**
+ * Renders a vertical list of children (group / layout-column), pairing
+ * consecutive `width: "half"` buttons into one row like the top-level list.
+ */
+@Composable
+private fun RenderComponentList(
+    children: List<ScriptUIComponent>,
+    executing: Boolean,
+    executingFunction: String?,
+    folder: () -> DocumentFile?,
+    onFieldValue: (String, String) -> Unit,
+    onChecked: (String, Boolean) -> Unit,
+    onNumberStep: (String, Double) -> Unit,
+    onButton: (String) -> Unit,
+    onGridItem: (String, String) -> Unit,
+    onLoadHistory: (String) -> Unit,
+    onClearHistory: (String) -> Unit,
+    historyFor: (String) -> List<String>?,
+    spacing: androidx.compose.ui.unit.Dp = 8.dp,
+    divider: Boolean = false,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        chunkHalfButtons(children).forEachIndexed { index, row ->
+            if (index > 0 && divider) HorizontalDivider()
+            if (row.size == 2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    row.forEach { child ->
+                        RenderComponent(
+                            component = child,
+                            executing = executing,
+                            executingFunction = executingFunction,
+                            folder = folder,
+                            onFieldValue = onFieldValue,
+                            onChecked = onChecked,
+                            onNumberStep = onNumberStep,
+                            onButton = onButton,
+                            onGridItem = onGridItem,
+                            onLoadHistory = onLoadHistory,
+                            onClearHistory = onClearHistory,
+                            historyFor = historyFor,
+                            buttonModifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            } else {
+                RenderComponent(
+                    component = row.single(),
+                    executing = executing,
+                    executingFunction = executingFunction,
+                    folder = folder,
+                    onFieldValue = onFieldValue,
+                    onChecked = onChecked,
+                    onNumberStep = onNumberStep,
+                    onButton = onButton,
+                    onGridItem = onGridItem,
+                    onLoadHistory = onLoadHistory,
+                    onClearHistory = onClearHistory,
+                    historyFor = historyFor,
+                )
+            }
+        }
+    }
+}
+
+
 @Composable
 private fun GroupComponent(
     component: ScriptUIComponent.Group,
@@ -694,7 +1070,10 @@ private fun GroupComponent(
     historyFor: (String) -> List<String>?,
 ) {
     var collapsed by remember { mutableStateOf(component.collapsed) }
-    ElevatedCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+    ElevatedCard(
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -717,24 +1096,21 @@ private fun GroupComponent(
         }
         if (!collapsed) {
             HorizontalDivider()
-            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                component.children.forEach { child ->
-                    RenderComponent(
-                        component = child,
-                        executing = executing,
-                        executingFunction = executingFunction,
-                        folder = folder,
-                        onFieldValue = onFieldValue,
-                        onChecked = onChecked,
-                        onNumberStep = onNumberStep,
-                        onButton = onButton,
-                        onGridItem = onGridItem,
-                        onLoadHistory = onLoadHistory,
-                        onClearHistory = onClearHistory,
-                        historyFor = historyFor,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                }
+            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                RenderComponentList(
+                    children = component.children,
+                    executing = executing,
+                    executingFunction = executingFunction,
+                    folder = folder,
+                    onFieldValue = onFieldValue,
+                    onChecked = onChecked,
+                    onNumberStep = onNumberStep,
+                    onButton = onButton,
+                    onGridItem = onGridItem,
+                    onLoadHistory = onLoadHistory,
+                    onClearHistory = onClearHistory,
+                    historyFor = historyFor,
+                )
             }
         }
     }
@@ -782,6 +1158,7 @@ private fun LayoutComponent(
                             onLoadHistory = onLoadHistory,
                             onClearHistory = onClearHistory,
                             historyFor = historyFor,
+                            inRowCell = true,
                         )
                     }
                 }
@@ -814,6 +1191,7 @@ private fun LayoutComponent(
                                     onLoadHistory = onLoadHistory,
                                     onClearHistory = onClearHistory,
                                     historyFor = historyFor,
+                                    inRowCell = true,
                                 )
                             }
                         }
@@ -826,33 +1204,43 @@ private fun LayoutComponent(
         }
 
         else -> {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = margin.dp).padding(pad.dp), verticalArrangement = Arrangement.spacedBy(spacing.dp)) {
-                component.children.forEachIndexed { index, child ->
-                    if (index > 0 && component.divider) HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    RenderComponent(
-                        component = child,
-                        executing = executing,
-                        executingFunction = executingFunction,
-                        folder = folder,
-                        onFieldValue = onFieldValue,
-                        onChecked = onChecked,
-                        onNumberStep = onNumberStep,
-                        onButton = onButton,
-                        onGridItem = onGridItem,
-                        onLoadHistory = onLoadHistory,
-                        onClearHistory = onClearHistory,
-                        historyFor = historyFor,
-                    )
-                }
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = margin.dp).padding(pad.dp)) {
+                RenderComponentList(
+                    children = component.children,
+                    executing = executing,
+                    executingFunction = executingFunction,
+                    folder = folder,
+                    onFieldValue = onFieldValue,
+                    onChecked = onChecked,
+                    onNumberStep = onNumberStep,
+                    onButton = onButton,
+                    onGridItem = onGridItem,
+                    onLoadHistory = onLoadHistory,
+                    onClearHistory = onClearHistory,
+                    historyFor = historyFor,
+                    spacing = spacing.dp,
+                    divider = component.divider,
+                )
             }
         }
     }
 }
 
-/** Console showing the return value (or error) of the last script invocation. */
+/**
+ * Console showing the return value (or error) of the last script invocation.
+ * Status only — cancelling lives in the top bar, not duplicated here.
+ */
 @Composable
-private fun ConsoleOutput(log: String, executing: Boolean) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+private fun ConsoleOutput(log: String, executing: Boolean, cancelling: Boolean = false) {
+    // No Batal here: the top bar carries the single run-cancel action.
+    ElevatedCard(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+    ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 stringResource(StringKey.output),
@@ -864,9 +1252,13 @@ private fun ConsoleOutput(log: String, executing: Boolean) {
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(top = 8.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.width(16.dp).height(16.dp))
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(StringKey.running), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        if (cancelling) "Membatalkan…" else stringResource(StringKey.running),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
             if (log.isNotEmpty()) {

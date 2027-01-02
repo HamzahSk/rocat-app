@@ -37,4 +37,19 @@ class AppScriptBrowserBridge(private val manager: HeadlessWebViewManager) : Scri
     override fun close() {
         runCatching { manager.close() }
     }
+
+    override fun show(): Boolean =
+        runCatching { manager.show() }.getOrDefault(false)
+
+    override fun hide(): Boolean =
+        runCatching { manager.hide() }.getOrDefault(false)
+
+    override fun isVisible(): Boolean =
+        runCatching { manager.isVisible() }.getOrDefault(false)
+
+    override fun waitForUser(timeoutMs: Long): String =
+        runCatching { manager.waitForUser(timeoutMs) }.getOrDefault("timeout")
+
+    override fun lastUserWaitOutcome(): String =
+        runCatching { manager.lastUserWaitOutcome() }.getOrDefault("")
 }

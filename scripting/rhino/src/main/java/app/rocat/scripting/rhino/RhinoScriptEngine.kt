@@ -6,8 +6,16 @@ import app.rocat.scripting.api.ScriptEnvironment
 import app.rocat.scripting.api.ScriptResult
 import app.rocat.scripting.api.ScriptUiBridge
 import app.rocat.scripting.api.ScriptSettingsBridge
+import app.rocat.scripting.api.JsoupBridge
+import app.rocat.scripting.api.JsoupElement
+import app.rocat.scripting.api.RO_CAT_BROWSER_WRAPPER_JS
+import app.rocat.scripting.api.RO_CAT_CORE_WRAPPER_JS
+import app.rocat.scripting.api.RO_CAT_NET_WRAPPER_JS
+import app.rocat.scripting.api.RO_CAT_SETTINGS_WRAPPER_JS
+import app.rocat.scripting.api.ScriptZlib
 import app.rocat.scripting.api.model.Script
 import app.rocat.scripting.api.network.scriptFetch
+import app.rocat.scripting.api.typedSettingsJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -226,6 +234,12 @@ class RhinoScriptEngine(
         // there is no RoCatUI bridge (e.g. plain executions).
         cx.evaluateString(scope, RO_CAT_CORE_WRAPPER_JS, "RoCatCore.js", 1, null)
 
+        // RoCat.zlib (synchronous compression) also works on Rhino. RoCat.tcp
+        // is QuickJS-only: its contract is Promise-based and packages (the
+        // only scripts allowed TCP) always run QuickJS.
+        ScriptableObject.putProperty(scope, "__rocatZlibBridge__", RoCatZlibBridge(cx, scope))
+        cx.evaluateString(scope, RO_CAT_NET_WRAPPER_JS, "RoCatNet.js", 1, null)
+
         // Tahap 35: per-script settings bridge. When present the engine installs the
         // global `RoCat.settings` object (typed snapshot from the native bridge),
         // `RoCat.onSettingsChanged(fn)`, `RoCat.saveHistory/clearHistory(key, value)`
@@ -238,53 +252,6 @@ class RhinoScriptEngine(
             cx.evaluateString(scope, RO_CAT_SETTINGS_WRAPPER_JS, "RoCatSettings.js", 1, null)
         }
         return scope
-    }
-
-    /**
-     * Serialises [ScriptSettingsBridge.snapshot] to a JS-value JSON object, coercing
-     * each value to a boolean/number/string according to the bridge's declared types.
-     * Scripts read `RoCat.settings.<key>` with the correct JS type (e.g. `=== true`,
-     * numeric comparisons) instead of raw strings.
-     */
-    private fun typedSettingsJson(bridge: ScriptSettingsBridge): String {
-        val types = bridge.types()
-        val values = bridge.snapshot()
-        val sb = StringBuilder("{")
-        var first = true
-        for ((key, raw) in values) {
-            if (!first) sb.append(',')
-            first = false
-            sb.append('"').append(escapeJsonString(key)).append("\":")
-            sb.append(coerceToJsonValue(raw, types[key]))
-        }
-        sb.append('}')
-        return sb.toString()
-    }
-
-    private fun coerceToJsonValue(raw: String, type: String?): String {
-        if (type == null) return quoted(raw)
-        return when (type.lowercase()) {
-            "boolean" -> if (raw.trim().equals("true", ignoreCase = true) || raw.trim() == "1") "true" else "false"
-            "number" -> raw.trim().toDoubleOrNull()?.let {
-                if (it.isFinite()) { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } else "0"
-            } ?: "0"
-            else -> quoted(raw)
-        }
-    }
-
-    private fun quoted(value: String): String = "\"" + escapeJsonString(value) + "\""
-
-    private fun escapeJsonString(value: String): String = buildString {
-        for (ch in value) {
-            when (ch) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> append(ch)
-            }
-        }
     }
 
     private fun runFetch(
@@ -441,6 +408,33 @@ private fun throwJsError(cx: Context, scope: Scriptable, message: String): Nothi
 }
 
 /**
+ * Synchronous zlib bridge behind `RoCat.zlib` on Rhino (base64 in/out, same
+ * contract as QuickJS). Failures become JS-catchable `Error`s via
+ * [throwJsError], never raw Java exceptions escaping the script.
+ */
+private class RoCatZlibBridge(
+    private val cx: Context,
+    private val scope: Scriptable,
+) : ScriptableObject() {
+
+    init {
+        put("zstdCompress", this, Fn { args -> convert(args) { ScriptZlib.zstdCompressBase64(it) } })
+        put("zstdDecompress", this, Fn { args -> convert(args) { ScriptZlib.zstdDecompressBase64(it) } })
+        put("inflate", this, Fn { args -> convert(args) { ScriptZlib.inflateBase64(it) } })
+        put("deflate", this, Fn { args -> convert(args) { ScriptZlib.deflateBase64(it) } })
+    }
+
+    private fun convert(args: Array<out Any?>, operation: (String) -> String): String =
+        try {
+            operation(argString(args, 0))
+        } catch (e: Exception) {
+            throwJsError(cx, scope, e.message ?: e.javaClass.simpleName)
+        }
+
+    override fun getClassName(): String = "RoCatZlibBridge"
+}
+
+/**
  * The `RoCatDOM` global: the Jsoup-backed DOM bridge exposed to user scripts.
  * Every function takes the raw HTML string plus a CSS selector and returns plain
  * JS values (strings, booleans, arrays of element objects) built via [cx] and
@@ -478,7 +472,12 @@ private class RoCatUiBridge(
 
     init {
         put("addInput", this, Fn { args -> runSafe { ui.addInput(argString(args, 0), argString(args, 1)) } })
-        put("addButton", this, Fn { args -> runSafe { ui.addButton(argString(args, 0), argString(args, 1)) } })
+        put("addButton", this, Fn { args ->
+            runSafe {
+                val (variant, icon, width) = argButtonOptions(args, 2)
+                ui.addButton(argString(args, 0), argString(args, 1), variant, icon, width)
+            }
+        })
         put("thumbnailPreview", this, Fn { args -> runSafe { ui.thumbnailPreview(argString(args, 0)) } })
         put("videoPreview", this, Fn { args -> runSafe { ui.videoPreview(argString(args, 0)) } })
         put("addImage", this, Fn { args ->
@@ -664,6 +663,26 @@ private class RoCatUiBridge(
         }
     }
 
+    /**
+     * Reads the button style options argument: an object
+     * `{ variant, icon, width }`, a variant string shorthand, or nothing.
+     * Unknown values pass through; the canvas normalises them to defaults.
+     */
+    private fun argButtonOptions(args: Array<out Any?>, index: Int): Triple<String, String, String> {
+        val value = args.getOrNull(index) ?: return Triple("", "", "")
+        if (value === Undefined.instance) return Triple("", "", "")
+        if (value !is Scriptable) return Triple(Context.toString(value), "", "")
+        val json = argJson(args, index)
+        if (json.isBlank()) return Triple("", "", "")
+        return try {
+            val obj = Json.parseToJsonElement(json) as? JsonObject ?: return Triple("", "", "")
+            fun field(key: String) = (obj[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            Triple(field("variant"), field("icon"), field("width"))
+        } catch (_: Exception) {
+            Triple("", "", "")
+        }
+    }
+
     private fun runSafe(block: () -> Unit) {
         try {
             block()
@@ -680,84 +699,6 @@ private class RoCatUiBridge(
             default
         }
 }
-
-/**
- * The auto-injected **settings bridge** (Tahap 35). `[RhinoScriptEngine]` evaluates
- * this into the scope *after* the core wrapper whenever the host supplies a
- * [ScriptSettingsBridge], exposing the ergonomic `RoCat.settings` object:
- *
- * - `RoCat.settings` — a typed snapshot of the script's persisted settings; direct
- *   property access (`RoCat.settings.username`), `get(key)`, `getAll()`.
- * - `RoCat.settings.set(key, value)` — persists a value and fires registered
- *   `onSettingsChanged` callbacks within the current execution.
- * - `RoCat.settings.setTemp(key, value)` / `getTemp(key)` — per-session storage.
- * - `RoCat.onSettingsChanged(fn)` — registers a callback for in-scope setting changes.
- * - `RoCat.saveHistory(key, value)` / `RoCat.clearHistory(key)` — input history.
- * - `RoCat.openSettings()` — asks the host to open this script's settings page.
- *
- * Written in ES5 (Rhino 1.7.15-safe). Every bridge call is guarded so a missing
- * bridge (plain executions) degrades gracefully.
- */
-const val RO_CAT_SETTINGS_WRAPPER_JS: String = """
-(function () {
-    var base = {};
-    try { base = JSON.parse(__rocatSettingsJson__ || "{}") || {}; } catch (e) { base = {}; }
-    var callbacks = [];
-
-    function bridge() {
-        if (typeof __rocatSettingsBridge__ === "undefined") return null;
-        return __rocatSettingsBridge__;
-    }
-
-    function fireChanged() {
-        for (var i = 0; i < callbacks.length; i++) {
-            try { callbacks[i](RoCat.settings); } catch (e) { /* listener errors are isolated */ }
-        }
-    }
-
-    base.get = function (k) { return base[k]; };
-    base.getAll = function () { return base; };
-    base.set = function (k, v) {
-        if (k === null || k === undefined) return;
-        if (v !== undefined) base[k] = v;
-        var b = bridge();
-        if (b) { try { b.setValue(String(k), String(v)); } catch (e) {} }
-        fireChanged();
-    };
-    base.setTemp = function (k, v) {
-        var b = bridge();
-        if (b) { try { b.setTemp(String(k), String(v)); } catch (e) {} }
-    };
-    base.getTemp = function (k) {
-        var b = bridge();
-        if (!b) return null;
-        try { return b.getTemp(String(k)); } catch (e) { return null; }
-    };
-
-    RoCat.settings = base;
-    RoCat.storage = {
-        set: function (key, value) { var b = bridge(); if (b) { try { b.storageSet(String(key), String(value)); } catch (e) {} } },
-        get: function (key) { var b = bridge(); if (!b) return null; try { return b.storageGet(String(key)); } catch (e) { return null; } },
-        remove: function (key) { var b = bridge(); if (b) { try { b.storageRemove(String(key)); } catch (e) {} } },
-        clear: function () { var b = bridge(); if (b) { try { b.storageClear(); } catch (e) {} } }
-    };
-    RoCat.onSettingsChanged = function (fn) {
-        if (typeof fn === "function") callbacks.push(fn);
-    };
-    RoCat.saveHistory = function (key, value) {
-        var b = bridge();
-        if (b) { try { b.saveHistory(String(key), String(value)); } catch (e) {} }
-    };
-    RoCat.clearHistory = function (key) {
-        var b = bridge();
-        if (b) { try { b.clearHistory(String(key)); } catch (e) {} }
-    };
-    RoCat.openSettings = function () {
-        var b = bridge();
-        if (b) { try { b.openSettings(); } catch (e) {} }
-    };
-})();
-"""
 
 /**
  * The native `__rocatSettingsBridge__` object: a thin pass-through to the host's
@@ -780,7 +721,12 @@ private class RoCatSettingsBridgeObject(
         put("storageGet", this, Fn { args -> runSafeValue(null) { bridge.storageGet(argString(args, 0)) } })
         put("storageRemove", this, Fn { args -> runSafe { bridge.storageRemove(argString(args, 0)) } })
         put("storageClear", this, Fn { runSafe { bridge.storageClear() } })
+        put("secureSet", this, Fn { args -> runSafe { bridge.secureSet(argString(args, 0), argString(args, 1)) } })
+        put("secureGet", this, Fn { args -> runSafeValue(null) { bridge.secureGet(argString(args, 0)) } })
+        put("secureRemove", this, Fn { args -> runSafe { bridge.secureRemove(argString(args, 0)) } })
+        put("secureClear", this, Fn { runSafe { bridge.secureClear() } })
         put("openSettings", this, Fn { runSafe { bridge.openSettings() } })
+        put("diagnostic", this, Fn { args -> runSafe { bridge.diagnostic(argString(args, 0), argString(args, 1)) } })
     }
 
     override fun getClassName(): String = "RoCatSettingsBridge"

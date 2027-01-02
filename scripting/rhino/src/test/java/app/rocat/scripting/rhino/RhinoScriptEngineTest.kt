@@ -56,6 +56,28 @@ class RhinoScriptEngineTest {
     }
 
     @Test
+    fun `rocat zlib works and tcp stays undefined on rhino`() = runBlocking {
+        val source = """
+            function main() {
+                var hello = "aGVsbG8=";
+                var out = [];
+                out.push(RoCat.zlib.zstdDecompress(RoCat.zlib.zstdCompress(hello)) === hello);
+                out.push(RoCat.zlib.inflate(RoCat.zlib.deflate(hello)) === hello);
+                out.push(typeof RoCat.tcp);
+                try {
+                    RoCat.zlib.inflate("Z2FyYmFnZSEh");
+                    out.push("corrupt:none");
+                } catch (e) {
+                    out.push("corrupt:threw");
+                }
+                return out.join("|");
+            }
+        """.trimIndent()
+        val result = engine.execute(script(source), environment)
+        assertEquals(ScriptResult.Success("true|true|undefined|corrupt:threw"), result)
+    }
+
+    @Test
     fun `returns last expression when no main`() = runBlocking {
         val result = engine.execute(script("1 + 41"), environment)
 

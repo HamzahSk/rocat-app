@@ -33,11 +33,26 @@ sealed class ScriptUIComponent {
         override val flex: Int? = null,
     ) : Field()
 
-    /** A button that re-invokes the script function named [functionName]. */
+    /**
+     * A button that re-invokes the script function named [functionName].
+     *
+     * [variant] is one of `primary` (default), `tonal`, `secondary`/`outlined`,
+     * `text`, `destructive` (filled error) or `destructive-outlined` (error
+     * outline, for reversible danger like logout). [icon] is an optional
+     * allowlisted Material icon name (see [normalizeButtonIcon]); unknown names
+     * render no icon. [width] is `auto` (default, wrap-content — the legacy
+     * script layout, now start-aligned instead of right-aligned), `full`, or
+     * `half` (two consecutive half buttons share one row). Unknown values are
+     * normalised to the defaults by [normalizeButtonVariant] /
+     * [normalizeButtonWidth] / [normalizeButtonIcon] at parse/bridge time.
+     */
     data class Button(
         val label: String,
         val functionName: String,
         override val flex: Int? = null,
+        val variant: String = "primary",
+        val icon: String = "",
+        val width: String = "auto",
     ) : ScriptUIComponent()
 
     /** An image preview rendered with Coil (Tahap 18.1: optional title + download). */
@@ -426,7 +441,14 @@ fun parseComponent(element: JsonElement): ScriptUIComponent? {
             int("spacing", 8),
             str("align", "start"),
         )
-        "button" -> ScriptUIComponent.Button(str("label"), str("fn").ifBlank { str("function") }.ifBlank { str("onClick") }, flex)
+        "button" -> ScriptUIComponent.Button(
+            label = str("label"),
+            functionName = str("fn").ifBlank { str("function") }.ifBlank { str("onClick") },
+            flex = flex,
+            variant = normalizeButtonVariant(str("variant")),
+            icon = normalizeButtonIcon(str("icon")),
+            width = normalizeButtonWidth(str("width")),
+        )
         "alert" -> ScriptUIComponent.Alert(str("message").ifBlank { str("text") }, str("level", "info"), flex)
         "badges" -> parseBadgeGroup(JsonArray(list("badges").map { JsonPrimitive(it) }).toString())
         "grid" -> parseGrid(
@@ -456,4 +478,38 @@ fun parseComponent(element: JsonElement): ScriptUIComponent? {
         )
         else -> null
     }
+}
+
+/** Button variants a script may request; anything else falls back to `primary`. */
+val BUTTON_VARIANTS: Set<String> = setOf(
+    "primary", "tonal", "secondary", "outlined", "text",
+    "destructive", "destructive-outlined",
+)
+
+/** Tolerant variant normalisation: case/space-insensitive, unknown -> `primary`. */
+fun normalizeButtonVariant(raw: String?): String {
+    val v = raw?.trim()?.lowercase()?.replace('_', '-')?.replace(' ', '-') ?: return "primary"
+    return if (v in BUTTON_VARIANTS) v else "primary"
+}
+
+/** Tolerant width normalisation: `full`/`half`/`auto`, unknown -> `auto` (legacy). */
+fun normalizeButtonWidth(raw: String?): String {
+    val v = raw?.trim()?.lowercase()
+    return if (v == "full" || v == "half") v else "auto"
+}
+
+/**
+ * Allowlisted button icon names (mapped to Material vector icons by the canvas
+ * renderer). Scripts can never inject arbitrary drawables; unknown names -> "".
+ */
+val BUTTON_ICONS: Set<String> = setOf(
+    "add", "login", "logout", "play", "refresh", "swap", "share", "settings",
+    "search", "download", "back", "delete", "check", "edit", "home", "info",
+    "warning", "close", "task", "send", "key", "account",
+)
+
+/** Tolerant icon normalisation: unknown names render no icon. */
+fun normalizeButtonIcon(raw: String?): String {
+    val v = raw?.trim()?.lowercase() ?: return ""
+    return if (v in BUTTON_ICONS) v else ""
 }

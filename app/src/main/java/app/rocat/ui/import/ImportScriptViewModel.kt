@@ -3,6 +3,7 @@ package app.rocat.ui.import
 import androidx.lifecycle.viewModelScope
 import app.rocat.core.common.injekt.Injekt
 import app.rocat.core.viewmodel.StateViewModel
+import app.rocat.data.script.FetchedScript
 import app.rocat.data.script.ScriptSourceFetcher
 import app.rocat.domain.script.ImportScript
 import app.rocat.scripting.api.model.Script
@@ -42,11 +43,14 @@ class ImportScriptViewModel(
             try {
                 // URL normalization (scheme injection + GitHub blob rewrite) happens
                 // inside the fetcher; network work runs on Dispatchers.IO there.
-                val fetched = scriptSourceFetcher.fetchSource(url)
-                val script = importScript.await(fetched)
+                // A .zip/.rocat URL (or zip content type) imports as a package.
+                val script = when (val fetched = scriptSourceFetcher.fetch(url)) {
+                    is FetchedScript.Source -> importScript.await(fetched.source)
+                    is FetchedScript.Package -> importScript.awaitPackage(fetched.bytes)
+                }
                 persistToStorage(script)
                 mutableState.update {
-                    it.copy(busy = false, url = "", message = "Imported \"${script.name}\" v${script.version}")
+                    it.copy(busy = false, url = "", message = importedMessage(script))
                 }
                 onImported(script.id)
             } catch (e: Exception) {
@@ -67,7 +71,7 @@ class ImportScriptViewModel(
                 val script = importScript.await(source)
                 persistToStorage(script)
                 mutableState.update {
-                    it.copy(busy = false, source = "", message = "Imported \"${script.name}\" v${script.version}")
+                    it.copy(busy = false, source = "", message = importedMessage(script))
                 }
                 onImported(script.id)
             } catch (e: Exception) {
@@ -75,6 +79,30 @@ class ImportScriptViewModel(
             }
         }
     }
+
+    /** Imports a ZIP script package picked from device storage (raw bytes). */
+    fun importFromPackageBytes(bytes: ByteArray, onImported: (String) -> Unit) {
+        viewModelScope.launch {
+            mutableState.update { it.copy(busy = true, error = null, message = null) }
+            try {
+                val script = importScript.awaitPackage(bytes)
+                persistToStorage(script)
+                mutableState.update {
+                    it.copy(busy = false, message = importedMessage(script))
+                }
+                onImported(script.id)
+            } catch (e: Exception) {
+                mutableState.update { it.copy(busy = false, error = friendlyMessage(e)) }
+            }
+        }
+    }
+
+    private fun importedMessage(script: Script): String =
+        if (script.isPackage) {
+            "Imported package \"${script.name}\" v${script.version} (${script.files.size} files)"
+        } else {
+            "Imported \"${script.name}\" v${script.version}"
+        }
 
     fun loadExample() = mutableState.update { it.copy(source = EXAMPLE_SCRIPT) }
 

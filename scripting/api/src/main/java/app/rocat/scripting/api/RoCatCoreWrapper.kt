@@ -1,8 +1,8 @@
-package app.rocat.scripting.rhino
+package app.rocat.scripting.api
 
 /**
- * The auto-injected **universal core wrapper** (Tahap 22.1). `[RhinoScriptEngine]`
- * evaluates this into every fresh Rhino scope *before* any user script runs, exposing
+ * The auto-injected **universal core wrapper** (Tahap 22.1). `The script engines`
+ * evaluates this into every fresh engine scope *before* any user script runs, exposing
  * the ergonomic global `RoCat` object:
  *
  * - `RoCat.render(items)` — accepts a single UI descriptor or an array of them and
@@ -80,7 +80,11 @@ var RoCat = (function () {
             if (type === "clear" || type === "reset") { RoCatUI.clear(); return; }
             if (type === "input") { RoCatUI.addInput(pick(item, "id", ""), pick(item, "hint", "")); return; }
             if (type === "button") {
-                RoCatUI.addButton(pick(item, "label", ""), pick(item, "fn", "") || pick(item, "function", "") || pick(item, "onClick", ""));
+                RoCatUI.addButton(pick(item, "label", ""), pick(item, "fn", "") || pick(item, "function", "") || pick(item, "onClick", ""), {
+                    variant: pick(item, "variant", ""),
+                    icon: pick(item, "icon", ""),
+                    width: pick(item, "width", "")
+                });
                 return;
             }
             if (type === "image") {

@@ -28,8 +28,8 @@ fun BadgeGroupCard(
     ScriptCanvasCard(modifier = modifier) {
         FlowRow(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             badges.forEach { badge ->
                 Surface(

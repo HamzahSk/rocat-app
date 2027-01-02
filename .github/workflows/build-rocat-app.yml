@@ -29,6 +29,54 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # Bukti substitusi artefak -jvm untuk unit test QuickJS (native .so
+      # Android tidak bisa di-load JVM desktop).
+      - name: Show QuickJS test runtime dependencies
+        run: >
+          ./gradlew :scripting:quickjs:dependencies
+          --configuration debugUnitTestRuntimeClasspath --no-daemon
+          | grep -i quickjs || true
+
+      # Unit tests: engine scripting (Rhino legacy + QuickJS modern + routing),
+      # domain, data. Gagal di sini = APK tidak dibangun.
+      - name: Run unit tests
+        run: >
+          ./gradlew
+          :scripting:api:testDebugUnitTest
+          :scripting:rhino:testDebugUnitTest
+          :scripting:quickjs:testDebugUnitTest
+          :domain:testDebugUnitTest
+          :data:testDebugUnitTest
+          :app:testDebugUnitTest
+          --no-daemon
+
+      # Paket contoh Manus: tes logika Node + zip ter-commit harus sama
+      # persis dengan hasil rebuild dari folder sumber.
+      - name: Test Manus package + verify zip
+        run: |
+          node --test "scripts/manus-ai/test/*.test.js"
+          sha256sum scripts/manus-ai.zip > /tmp/manus-zip.sha
+          node scripts/build-manus-zip.mjs
+          sha256sum -c /tmp/manus-zip.sha
+
+      # Paket ML Stalker: pola sama (tes Node offline + zip rebuild).
+      - name: Test ML Stalker package + verify zip
+        run: |
+          node --test "scripts/ml-stalker/test/*.test.js"
+          sha256sum scripts/ml-stalker.zip > /tmp/ml-stalker-zip.sha
+          node scripts/build-ml-stalker-zip.mjs
+          sha256sum -c /tmp/ml-stalker-zip.sha
+
+      - name: Upload unit test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore
+
       # 1. Decode keystore dari Base64 secret ke file jks
       - name: Decode Keystore
         env:
@@ -58,4 +106,7 @@ jobs:
         with:
           name: rocat-app-arm64-release
           # Path diubah karena project sudah berada di root repository
-          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          path: |
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk
+            scripts/manus-ai.zip
+            scripts/ml-stalker.zip
