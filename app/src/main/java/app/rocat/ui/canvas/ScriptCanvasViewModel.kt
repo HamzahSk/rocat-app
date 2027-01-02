@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import app.rocat.core.common.injekt.Injekt
+import app.rocat.core.common.log.AppLog
 import app.rocat.core.viewmodel.StateViewModel
 import app.rocat.data.script.ScriptManager
 import app.rocat.domain.script.ExecuteScript
@@ -147,6 +148,11 @@ class ScriptCanvasViewModel(
      */
     fun cancelRun() {
         val cancelling = state.value.run.requestCancel() ?: return
+        AppLog.i(
+            "ScriptRun",
+            "run dibatalkan user scriptId=$scriptId " +
+                "scriptName=${state.value.script?.name} handler=${cancelling.functionName}",
+        )
         mutableState.update { it.copy(run = cancelling) }
         // Drop bridge updates the cancelled run already queued on the main
         // thread, so no orphan log/component lands after the cancel. The
@@ -186,6 +192,10 @@ class ScriptCanvasViewModel(
             // so its script thread can actually unwind.
             headlessWebViewManager.cancelUserWait()
             executionJob?.cancel()
+            AppLog.i(
+                "ScriptRun",
+                "run digantikan (supersede) scriptId=$scriptId handler=$functionName",
+            )
         }
         mutableState.update { it.copy(run = started) }
         executionJob = viewModelScope.launch {
@@ -197,8 +207,21 @@ class ScriptCanvasViewModel(
                     when (result) {
                         is ScriptResult.Success ->
                             finishRun(runId, CanvasRunOutcome.SUCCEEDED, successMessage(result.value))
-                        is ScriptResult.Failure ->
-                            finishRun(runId, CanvasRunOutcome.FAILED, formatFailure(result.error))
+                        is ScriptResult.Failure -> {
+                            val formatted = formatFailure(result.error)
+                            // Blank = deliberately suppressed (e.g. a script
+                            // without onLaunch is a blank canvas, not an
+                            // error); only real failures hit the error log.
+                            if (formatted.isNotBlank()) {
+                                AppLog.e(
+                                    "ScriptRun",
+                                    "run gagal scriptId=$scriptId " +
+                                        "scriptName=${state.value.script?.name} " +
+                                        "handler=$functionName error=${result.error}",
+                                )
+                            }
+                            finishRun(runId, CanvasRunOutcome.FAILED, formatted)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -208,6 +231,12 @@ class ScriptCanvasViewModel(
                 if (!currentCoroutineContext().isActive) {
                     finishRun(runId, CanvasRunOutcome.CANCELLED, "")
                 } else {
+                    AppLog.e(
+                        "ScriptRun",
+                        "run exception scriptId=$scriptId " +
+                            "scriptName=${state.value.script?.name} handler=$functionName",
+                        e,
+                    )
                     finishRun(
                         runId,
                         CanvasRunOutcome.FAILED,
