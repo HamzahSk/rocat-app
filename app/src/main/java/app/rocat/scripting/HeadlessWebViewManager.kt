@@ -19,9 +19,15 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import app.rocat.core.common.util.WebViewUtil
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -37,6 +43,19 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
+ * Snapshot of the shared WebView's visible-overlay state, observed by the
+ * canvas UI. [visible] drives the overlay; [waitingForUser] is true while a
+ * script thread is parked in `waitForUser`; [url]/[title] feed the overlay
+ * header.
+ */
+data class VisibleBrowserState(
+    val visible: Boolean = false,
+    val waitingForUser: Boolean = false,
+    val url: String = "",
+    val title: String = "",
+)
+
+/**
  * Manages a single **headless** [WebView] (Tahap 23: dual-mode scraping engine) that
  * backs the script-facing `RoCatPage` global.
  *
@@ -47,6 +66,15 @@ import kotlin.math.roundToInt
  *
  * The WebView is created lazily on first use, attached to a transparent 1x1 host when
  * an Activity is available, and torn down by [close].
+ *
+ * The same WebView doubles as the **visible browser**: [show] flips
+ * [browserState] and the canvas reparents this exact view into an overlay
+ * ([attachToOverlay] / [detachFromOverlay]) so the user can solve a captcha
+ * or finish a login manually, then [waitForUser] resumes the script.
+ * Showing/hiding never reloads the page — DOM, history and the cookie jar
+ * (shared with OkHttp via `AndroidCookieJar`) are identical in both modes.
+ * That sharing is also the isolation limit: cookies are app-wide, not
+ * per-script; scripts only ever see cookies for the current page URL.
  */
 class HeadlessWebViewManager(
     private val appContext: Context,
@@ -66,6 +94,26 @@ class HeadlessWebViewManager(
     /** Supplies the current UI host without retaining an Activity beyond its lifecycle. */
     fun bindActivity(context: Context?) {
         activityRef = WeakReference(context as? Activity)
+    }
+
+    private val _browserState = MutableStateFlow(VisibleBrowserState())
+
+    /** Visible-overlay state for the canvas UI (see [VisibleBrowserState]). */
+    val browserState: StateFlow<VisibleBrowserState> = _browserState.asStateFlow()
+
+    /** The script thread currently parked in [waitForUser], if any. */
+    private val userWaiter = AtomicReference<UserWaiter?>(null)
+
+    /** Latch of the in-flight [open] navigation, counted down by the client. */
+    private val pageLoadLatch = AtomicReference<CountDownLatch?>(null)
+
+    private class UserWaiter {
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<String?>(null)
+
+        fun resolve(outcome: String) {
+            if (result.compareAndSet(null, outcome)) latch.countDown()
+        }
     }
 
     private val interceptedResponses = ConcurrentHashMap<String, String>()
@@ -121,8 +169,14 @@ class HeadlessWebViewManager(
                 }
                 wv.setBackgroundColor(Color.TRANSPARENT)
                 wv.addJavascriptInterface(NetworkResponseBridge(), NETWORK_BRIDGE_NAME)
-                wv.webViewClient = WebViewClient()
+                wv.webViewClient = createWebViewClient()
                 wv.webChromeClient = object : WebChromeClient() {
+                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                        if (!title.isNullOrBlank()) {
+                            _browserState.update { it.copy(title = title) }
+                        }
+                    }
+
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                         consoleMessage?.let { message ->
                             Log.d(
@@ -173,29 +227,241 @@ class HeadlessWebViewManager(
         interceptedResponses.clear()
         interceptedUrls.clear()
         val latch = CountDownLatch(1)
+        pageLoadLatch.set(latch)
         onMain {
             try {
-                wv.webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                        view?.evaluateJavascript(NETWORK_INTERCEPTOR_JS, null)
-                    }
-
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        view?.post {
-                            layoutWebView(view)
-                            view.onWindowFocusChanged(true)
-                            Log.d(LOG_TAG, "Page finished: $url\n${getDebugInfo()}")
-                        }
-                        latch.countDown()
-                    }
-                }
+                _browserState.update { it.copy(url = url) }
                 wv.loadUrl(url)
             } catch (error: Throwable) {
                 Log.e(LOG_TAG, "Open failed: $url", error)
                 latch.countDown()
             }
         }
-        return latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } finally {
+            pageLoadLatch.compareAndSet(latch, null)
+        }
+    }
+
+    /**
+     * The one WebViewClient for the shared WebView: feeds the network
+     * interceptor, counts down the in-flight [open] latch, and keeps
+     * [browserState] url/title current for the overlay header (including
+     * manual navigation while visible).
+     */
+    private fun createWebViewClient(): WebViewClient = object : WebViewClient() {
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            view?.evaluateJavascript(NETWORK_INTERCEPTOR_JS, null)
+            if (!url.isNullOrBlank()) _browserState.update { it.copy(url = url) }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            view?.post {
+                // While visible the overlay owns the layout; forcing the
+                // headless viewport would shrink the page under the user.
+                if (!_browserState.value.visible) layoutWebView(view)
+                view.onWindowFocusChanged(true)
+                Log.d(LOG_TAG, "Page finished: $url\n${getDebugInfo()}")
+            }
+            if (!url.isNullOrBlank()) _browserState.update { it.copy(url = url) }
+            view?.title?.takeIf { it.isNotBlank() }?.let { title ->
+                _browserState.update { it.copy(title = title) }
+            }
+            pageLoadLatch.getAndSet(null)?.countDown()
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?,
+        ) {
+            if (request?.isForMainFrame == true) {
+                pageLoadLatch.getAndSet(null)?.countDown()
+            }
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            if (!url.isNullOrBlank()) _browserState.update { it.copy(url = url) }
+        }
+    }
+
+    // =====================================================================
+    // Visible browser — same WebView, reparented into the canvas overlay
+    // =====================================================================
+
+    /** Runs [block] on the main thread and waits for it (inline when already there). */
+    private fun runOnMainSync(block: () -> Unit): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return try {
+                block()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        mainHandler.post {
+            try {
+                block()
+                ok.set(true)
+            } catch (_: Throwable) {
+                // A view-hierarchy race must never crash the UI thread.
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(5, TimeUnit.SECONDS) && ok.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /**
+     * Shows the shared WebView as a visible overlay. Only the state flips
+     * here — the canvas observes [browserState] and reparents the view via
+     * [attachToOverlay]. The page is not reloaded.
+     */
+    fun show(): Boolean {
+        val wv = ensureWebView() ?: return false
+        return runOnMainSync {
+            wv.setBackgroundColor(Color.WHITE)
+            _browserState.update {
+                it.copy(
+                    visible = true,
+                    url = wv.url?.takeIf { u -> u.isNotBlank() } ?: it.url,
+                    title = wv.title?.takeIf { t -> t.isNotBlank() } ?: it.title,
+                )
+            }
+        }
+    }
+
+    /** Hides the overlay; the canvas returns the WebView to its headless host. */
+    fun hide(): Boolean {
+        if (webView == null) {
+            _browserState.update { it.copy(visible = false) }
+            return true
+        }
+        return runOnMainSync {
+            _browserState.update { it.copy(visible = false) }
+        }
+    }
+
+    fun isVisible(): Boolean = _browserState.value.visible
+
+    /**
+     * Shows the overlay and parks the calling (script) thread until the user
+     * presses Selesai/Batal ([completeUserWait]), the run is cancelled
+     * ([cancelUserWait] / thread interrupt), or [timeoutMs] elapses
+     * (non-positive = [DEFAULT_USER_WAIT_MS]). Returns `"done"`,
+     * `"cancelled"` or `"timeout"`; the overlay is hidden again on return.
+     * Polling in short slices keeps the wait interruptible without ever
+     * blocking the main thread.
+     */
+    fun waitForUser(timeoutMs: Long): String {
+        if (!show()) return "timeout"
+        val waiter = UserWaiter()
+        // A newer wait supersedes an older parked one (should not happen
+        // with serialized page calls, but never leave a thread parked).
+        userWaiter.getAndSet(waiter)?.resolve("cancelled")
+        _browserState.update { it.copy(visible = true, waitingForUser = true) }
+        val effectiveTimeout = if (timeoutMs > 0) timeoutMs else DEFAULT_USER_WAIT_MS
+        val deadline = System.currentTimeMillis() + effectiveTimeout
+        var outcome: String? = null
+        while (outcome == null) {
+            outcome = waiter.result.get()
+            if (outcome != null) break
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            try {
+                waiter.latch.await(minOf(remaining, USER_WAIT_POLL_MS), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                outcome = "cancelled"
+            }
+        }
+        val result = outcome ?: waiter.result.get() ?: "timeout"
+        userWaiter.compareAndSet(waiter, null)
+        _browserState.update { it.copy(waitingForUser = false) }
+        hide()
+        return result
+    }
+
+    /** Overlay Selesai/Batal buttons: resolves [waitForUser] and hides. */
+    fun completeUserWait(done: Boolean) {
+        userWaiter.get()?.resolve(if (done) "done" else "cancelled")
+        hide()
+    }
+
+    /** Script-run cancellation: unblocks [waitForUser] as `"cancelled"`. */
+    fun cancelUserWait() {
+        userWaiter.get()?.resolve("cancelled")
+        _browserState.update { it.copy(waitingForUser = false) }
+        hide()
+    }
+
+    /**
+     * Reparents the shared WebView into the canvas overlay [parent]
+     * (MATCH_PARENT). Idempotent — safe to call on every recomposition.
+     * The page, history and cookies are untouched.
+     */
+    fun attachToOverlay(parent: FrameLayout): Boolean {
+        val wv = webView ?: ensureWebView() ?: return false
+        if (wv.parent === parent) return true
+        return runOnMainSync {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.setBackgroundColor(Color.WHITE)
+            wv.isFocusable = true
+            wv.isFocusableInTouchMode = true
+            parent.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            wv.requestLayout()
+            wv.onResume()
+            wv.requestFocus()
+        }
+    }
+
+    /**
+     * Returns the WebView from the overlay to its transparent 1x1 headless
+     * host (creating the host attachment again if the Activity changed).
+     * No-op when already headless or after [close].
+     */
+    fun detachFromOverlay() {
+        val wv = webView ?: return
+        runOnMainSync {
+            val parent = wv.parent as? ViewGroup ?: return@runOnMainSync
+            val container = containerView
+            if (parent === container) return@runOnMainSync
+            parent.removeView(wv)
+            wv.setBackgroundColor(Color.TRANSPARENT)
+            if (container != null && webView === wv) {
+                if (container.parent == null) {
+                    val activity = activityRef.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+                    activity?.window?.decorView?.let { decor ->
+                        (decor as? ViewGroup)?.addView(
+                            container,
+                            ViewGroup.LayoutParams(HEADLESS_CONTAINER_SIZE, HEADLESS_CONTAINER_SIZE),
+                        )
+                    }
+                }
+                container.addView(
+                    wv,
+                    FrameLayout.LayoutParams(DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT),
+                )
+                layoutWebView(wv)
+            }
+        }
     }
 
     /** Fills the element matching [selector] with [text] (React/Vue-friendly events). */
@@ -263,6 +529,8 @@ class HeadlessWebViewManager(
      */
     private fun measureIfNeeded(wv: WebView) {
         if (wv.width > 0 && wv.height > 0) return
+        // Visible: the overlay layout owns the size, never force headless dims.
+        if (_browserState.value.visible) return
         val latch = CountDownLatch(1)
         onMain {
             try {
@@ -308,7 +576,7 @@ class HeadlessWebViewManager(
                 wv.onWindowFocusChanged(true)
                 wv.requestFocus(View.FOCUS_DOWN)
                 wv.requestFocusFromTouch()
-                layoutWebView(wv)
+                if (!_browserState.value.visible) layoutWebView(wv)
             } catch (_: Throwable) {
                 // Best-effort focus hints — native dispatch still applies below.
             } finally {
@@ -579,6 +847,8 @@ class HeadlessWebViewManager(
 
     /** Releases the hidden WebView and frees its memory (safe to call repeatedly). */
     fun close() {
+        userWaiter.getAndSet(null)?.resolve("cancelled")
+        _browserState.update { VisibleBrowserState() }
         onMain {
             val wv = webView
             webView = null
@@ -721,6 +991,7 @@ class HeadlessWebViewManager(
                     )
                     wv.layout(0, 0, oldWidth, oldHeight)
                     wv.scrollTo(oldViewScrollX, oldViewScrollY)
+                    wv.requestLayout()
                     wv.invalidate()
                 } catch (_: Throwable) {
                     // Preserve the screenshot result even if restoring the detached view fails.
@@ -942,6 +1213,8 @@ class HeadlessWebViewManager(
         const val MAX_RESPONSE_ENTRIES = 64
         const val NETWORK_BRIDGE_NAME = "RoCatBrowserBridge"
         const val HEADLESS_CONTAINER_SIZE = 1
+        const val DEFAULT_USER_WAIT_MS = 5L * 60 * 1000
+        const val USER_WAIT_POLL_MS = 100L
         const val LOG_TAG = "HeadlessWebView"
 
         val NETWORK_INTERCEPTOR_JS = """

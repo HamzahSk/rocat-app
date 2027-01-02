@@ -652,7 +652,13 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             scrollBottom: function () { return pageCall("scrollBottom", {}); },
             getCookies: function () { return pageCall("getCookies", {}); },
             setCookie: function (json) { return pageCall("setCookie", { cookieJson: jsonArg(json) }); },
-            clearCookies: function () { return pageCall("clearCookies", {}); }
+            clearCookies: function () { return pageCall("clearCookies", {}); },
+            show: function () { return pageCall("show", {}); },
+            hide: function () { return pageCall("hide", {}); },
+            isVisible: function () { return pageCall("isVisible", {}); },
+            waitForUser: function (timeoutMs) {
+                return pageCall("waitForUser", { timeoutMs: numArg(timeoutMs, 300000) });
+            }
         };
         // Promise queue over the single WebView: concurrent async callers
         // (Promise.all) run their page operations strictly one at a time.
@@ -675,7 +681,8 @@ internal const val QUICKJS_PRELUDE_JS: String = """
         var pageMethods = ["goto", "click", "fill", "type", "text", "content", "url", "title",
             "waitForSelector", "waitForLoad", "waitForTimeout", "evaluate", "screenshot",
             "scrollTo", "scrollBottom", "cookies", "setCookie", "clearCookies",
-            "goBack", "goForward", "reload", "stop", "close"];
+            "goBack", "goForward", "reload", "stop", "close",
+            "show", "hide", "waitForUser"];
         globalThis.pageAsync = {};
         pageMethods.forEach(function (method) {
             globalThis.pageAsync[method] = queuedPage("page", method);
@@ -703,6 +710,10 @@ internal const val QUICKJS_PRELUDE_JS: String = """
             storageGet: function (k) { return settingsCall("storageGet", { key: strArg(k) }); },
             storageRemove: function (k) { settingsCall("storageRemove", { key: strArg(k) }); },
             storageClear: function () { settingsCall("storageClear", {}); },
+            secureSet: function (k, v) { settingsCall("secureSet", { key: strArg(k), value: strArg(v) }); },
+            secureGet: function (k) { return settingsCall("secureGet", { key: strArg(k) }); },
+            secureRemove: function (k) { settingsCall("secureRemove", { key: strArg(k) }); },
+            secureClear: function () { settingsCall("secureClear", {}); },
             openSettings: function () { settingsCall("openSettings", {}); }
         };
     }

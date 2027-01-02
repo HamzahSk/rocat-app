@@ -90,9 +90,22 @@ internal class RoCatPageBridge(
             browser.setCookie(pageArgString(args, 0))
         })
         put("clearCookies", this, PageFn { browser.clearCookies() })
+
+        // Visible WebView (same page, overlay; show/hide never reloads).
+        // waitForUser blocks this script thread until Selesai/Batal/timeout.
+        put("show", this, PageFn { browser.show() })
+        put("hide", this, PageFn { browser.hide() })
+        put("isVisible", this, PageFn { browser.isVisible() })
+        put("waitForUser", this, PageFn { args ->
+            browser.waitForUser(pageArgLong(args, 0, DEFAULT_USER_WAIT_MS))
+        })
     }
 
     override fun getClassName(): String = "RoCatPageBridge"
+
+    private companion object {
+        const val DEFAULT_USER_WAIT_MS = 5L * 60 * 1000
+    }
 
     /**
      * The app bridge returns WebView's raw `evaluateJavascript` value — a JSON-encoded

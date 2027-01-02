@@ -38,8 +38,13 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class ScriptSettingsManager(
     private val database: AppDatabase,
+    private val secureCrypto: AesGcmSecureValueCrypto =
+        AesGcmSecureValueCrypto(AndroidKeystoreSecureKeyProvider()),
 ) {
-    private companion object { const val STORAGE_PREFIX = "__storage__:" }
+    private companion object {
+        const val STORAGE_PREFIX = "__storage__:"
+        const val SECURE_PREFIX = "__secure__:"
+    }
 
     /** In-memory per-script session values (scriptId -> key -> value). */
     private val tempStore = ConcurrentHashMap<String, MutableMap<String, String>>()
@@ -55,7 +60,9 @@ class ScriptSettingsManager(
     // ---- Settings page / repository API (suspend, main-thread safe) ----
 
     suspend fun load(scriptId: String): Map<String, String> = withContext(Dispatchers.IO) {
-        database.scriptSettingsDao().getAll(scriptId).associate { it.key to it.value }
+        database.scriptSettingsDao().getAll(scriptId)
+            .filterNot { it.key.startsWith(STORAGE_PREFIX) || it.key.startsWith(SECURE_PREFIX) }
+            .associate { it.key to it.value }
     }
 
     suspend fun getValue(scriptId: String, key: String, declaredDefault: String): String =
@@ -72,15 +79,27 @@ class ScriptSettingsManager(
             )
         }
 
-    /** Removes every persisted value so declared/implicit defaults apply again. */
+    /**
+     * Removes every persisted setting/storage value so declared/implicit
+     * defaults apply again. Secure-storage rows (credentials) survive a
+     * settings reset; they are only wiped with the script itself
+     * ([deleteAll]) or via `RoCat.secureStorage.clear()`.
+     */
     suspend fun resetToDefault(scriptId: String) = withContext(Dispatchers.IO) {
-        database.scriptSettingsDao().deleteAll(scriptId)
+        val dao = database.scriptSettingsDao()
+        dao.getAll(scriptId)
+            .filterNot { it.key.startsWith(SECURE_PREFIX) }
+            .forEach { dao.delete(scriptId, it.key) }
         tempStore.remove(scriptId)
     }
 
     /** Serialises the persisted values as `{ "scriptId": ..., "settings": { key: value } }`. */
     suspend fun exportSettings(scriptId: String): String = withContext(Dispatchers.IO) {
-        val values = database.scriptSettingsDao().getAll(scriptId).associate { it.key to it.value }
+        // Storage and (especially) secure-storage rows never leave the device
+        // through a settings export.
+        val values = database.scriptSettingsDao().getAll(scriptId)
+            .filterNot { it.key.startsWith(STORAGE_PREFIX) || it.key.startsWith(SECURE_PREFIX) }
+            .associate { it.key to it.value }
         buildJsonObject {
             put("scriptId", scriptId)
             put("settings", JsonObject(values.mapValues { JsonPrimitive(it.value) }))
@@ -104,6 +123,8 @@ class ScriptSettingsManager(
             if (settingsObj.isEmpty()) return@withContext false
 
             for ((key, value) in settingsObj) {
+                // Reserved buckets cannot be planted through an import.
+                if (key.startsWith(STORAGE_PREFIX) || key.startsWith(SECURE_PREFIX)) continue
                 val raw = (value as? JsonPrimitive)?.contentOrNull ?: continue
                 val type = settingTypes[key] ?: "string"
                 val validated = validate(key, raw, type, null)
@@ -156,7 +177,7 @@ class ScriptSettingsManager(
 
         override fun snapshot(): Map<String, String> {
             val persisted = runBlockingIo { database.scriptSettingsDao().getAll(script.id) }
-                .filterNot { it.key.startsWith(STORAGE_PREFIX) }
+                .filterNot { it.key.startsWith(STORAGE_PREFIX) || it.key.startsWith(SECURE_PREFIX) }
                 .associate { it.key to it.value }
             val declaredDefaults = declared.associate { it.key to it.normalizedDefault }
             val implicit = ScriptDefaultSettings.defaults.mapValues { it.value.value }
@@ -207,8 +228,51 @@ class ScriptSettingsManager(
             database.scriptSettingsDao().delete(script.id, STORAGE_PREFIX + key)
         }
 
-        override fun storageClear() = runBlockingIo {
-            database.scriptSettingsDao().deleteStorage(script.id, STORAGE_PREFIX + "%")
+        override fun storageClear() = runBlockingIo { clearPrefixed(STORAGE_PREFIX) }
+
+        // --- Secure storage: AES-GCM ciphertext rows, per script id. The
+        // AAD binds each value to this script + key; plaintext never hits
+        // disk or logs. Any failure (keystore unavailable, tamper) reads
+        // back as absent instead of crashing the script. ---
+
+        override fun secureSet(key: String, value: String) {
+            if (key.isBlank()) return
+            val encrypted = runCatching {
+                secureCrypto.encrypt(value, secureAad(key))
+            }.getOrNull() ?: return
+            runBlockingIo {
+                database.scriptSettingsDao().upsert(
+                    ScriptSettingEntity(script.id, SECURE_PREFIX + key, encrypted, "secure"),
+                )
+            }
+        }
+
+        override fun secureGet(key: String): String? {
+            if (key.isBlank()) return null
+            val stored = runBlockingIo {
+                database.scriptSettingsDao().get(script.id, SECURE_PREFIX + key)?.value
+            } ?: return null
+            return secureCrypto.decrypt(stored, secureAad(key))
+        }
+
+        override fun secureRemove(key: String) = runBlockingIo {
+            database.scriptSettingsDao().delete(script.id, SECURE_PREFIX + key)
+        }
+
+        override fun secureClear() = runBlockingIo { clearPrefixed(SECURE_PREFIX) }
+
+        private fun secureAad(key: String): String = script.id + "\n" + key
+
+        /**
+         * Deletes rows by exact prefix. (The DAO's LIKE delete would treat
+         * the `_` in `__secure__:` as a single-char wildcard and could match
+         * unrelated setting keys.)
+         */
+        private suspend fun clearPrefixed(prefix: String) {
+            val dao = database.scriptSettingsDao()
+            dao.getAll(script.id)
+                .filter { it.key.startsWith(prefix) }
+                .forEach { dao.delete(script.id, it.key) }
         }
     }
 

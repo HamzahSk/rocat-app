@@ -16,6 +16,7 @@ import app.rocat.domain.script.ExecuteScript
 import app.rocat.domain.script.GetScripts
 import app.rocat.scripting.ScriptSettingsManager
 import app.rocat.scripting.HeadlessWebViewManager
+import app.rocat.scripting.VisibleBrowserState
 import app.rocat.scripting.api.ScriptResult
 import app.rocat.scripting.api.ScriptBrowserBridge
 import app.rocat.scripting.api.ScriptUiBridge
@@ -29,6 +30,7 @@ import app.rocat.ui.components.parseBadgeGroup
 import app.rocat.ui.components.parseComponents
 import app.rocat.ui.components.parseGrid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -92,6 +94,55 @@ class ScriptCanvasViewModel(
      *  this and navigates to the per-script settings page. */
     private val _openSettingsRequest = MutableStateFlow(0L)
     val openSettingsRequest: StateFlow<Long> = _openSettingsRequest.asStateFlow()
+
+    /**
+     * Visible-browser overlay state of the shared WebView. The screen
+     * renders the overlay (reparenting the manager's WebView) whenever
+     * [VisibleBrowserState.visible] is true.
+     */
+    val browserState: StateFlow<VisibleBrowserState> = headlessWebViewManager.browserState
+
+    /** Overlay Selesai (true) / Batal (false): resolves a parked waitForUser. */
+    fun completeUserWait(done: Boolean) = headlessWebViewManager.completeUserWait(done)
+
+    /** Reparents the shared WebView into the overlay host (idempotent). */
+    fun attachBrowserOverlay(parent: android.widget.FrameLayout): Boolean =
+        headlessWebViewManager.attachToOverlay(parent)
+
+    /** Returns the shared WebView to its headless host when the overlay leaves. */
+    fun detachBrowserOverlay() = headlessWebViewManager.detachFromOverlay()
+
+    /**
+     * The currently running script execution (onLaunch render or a button /
+     * grid handler), if any. Guards against double runs and is what
+     * [cancelRun] cancels.
+     */
+    private var executionJob: Job? = null
+
+    val isRunning: Boolean get() = executionJob?.isActive == true
+
+    /**
+     * Cancels the running script: the coroutine is cancelled (QuickJS
+     * interrupts evaluation; Rhino is best-effort — it stops at the next
+     * bridge/instruction boundary), a parked `waitForUser` resolves as
+     * "cancelled" so the script thread unblocks, and the overlay hides.
+     * Progress logs already drawn stay on the canvas.
+     */
+    fun cancelRun() {
+        val job = executionJob ?: return
+        if (!job.isActive) return
+        headlessWebViewManager.cancelUserWait()
+        job.cancel()
+        mutableState.update {
+            it.copy(
+                executing = false,
+                executingFunction = null,
+                output = listOf(it.output, "Run dibatalkan.")
+                    .filter { line -> line.isNotBlank() }
+                    .joinToString("\n"),
+            )
+        }
+    }
 
     /**
      * Monotonic session id. Incremented whenever a fresh render starts (a new `onLaunch()`
@@ -278,6 +329,8 @@ class ScriptCanvasViewModel(
         )
 
     override fun onCleared() {
+        executionJob?.cancel()
+        headlessWebViewManager.cancelUserWait()
         super.onCleared()
         browserBridge.close()
     }
@@ -305,14 +358,19 @@ class ScriptCanvasViewModel(
      * script's `onLaunch()` function which repopulates the UI via `RoCatUI.*`.
      */
     private fun renderOnLaunch(script: Script) {
+        // A fresh render supersedes any run still in flight.
+        executionJob?.cancel()
+        headlessWebViewManager.cancelUserWait()
         uiSession++
         val session = uiSession
         postUi(session) { uiComponents.clear() }
         historyState.clear()
         historyLoaded.clear()
-        mutableState.update { it.copy(output = "") }
+        mutableState.update {
+            it.copy(output = "", executing = true, executingFunction = ON_LAUNCH_FUNCTION)
+        }
 
-        viewModelScope.launch {
+        executionJob = viewModelScope.launch {
             val result = try {
                 executeWith(script).invoke(script, ON_LAUNCH_FUNCTION)
             } catch (e: CancellationException) {
@@ -321,6 +379,8 @@ class ScriptCanvasViewModel(
                 ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
             }
             if (session != uiSession) return@launch
+            if (coroutineContext[Job]?.isActive != true) return@launch
+            mutableState.update { it.copy(executing = false, executingFunction = null) }
             if (result is ScriptResult.Failure) {
                 val error = result.error
                 if (error?.contains("no function") != true) {
@@ -500,9 +560,12 @@ class ScriptCanvasViewModel(
         inputs: Map<String, String>,
         args: List<String>,
     ) {
+        // One run at a time: a second tap while running is ignored instead
+        // of queueing a duplicate execution on the shared WebView.
+        if (executionJob?.isActive == true) return
         scrapeFolder()
         mutableState.update { it.copy(executing = true, executingFunction = functionName, output = "") }
-        viewModelScope.launch {
+        executionJob = viewModelScope.launch {
             val result = try {
                 if (args.isNotEmpty()) {
                     executeWith(script).invoke(script, functionName, args = args)
@@ -515,6 +578,9 @@ class ScriptCanvasViewModel(
                 ScriptResult.Failure(e.message ?: e.javaClass.simpleName)
             }
 
+            // A superseded/cancelled run must not overwrite newer state.
+            if (executionJob !== coroutineContext[Job]) return@launch
+            if (coroutineContext[Job]?.isActive != true) return@launch
             val message = when (result) {
                 is ScriptResult.Success -> normalizeOutput(result.value)
                 is ScriptResult.Failure -> "Error: ${result.error}"

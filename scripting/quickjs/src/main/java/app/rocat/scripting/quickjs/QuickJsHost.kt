@@ -378,6 +378,12 @@ internal class QuickJsHost(
             "getCookies" -> JsonPrimitive(browser.getCookies())
             "setCookie" -> JsonPrimitive(browser.setCookie(p.str("cookieJson")))
             "clearCookies" -> JsonPrimitive(browser.clearCookies())
+            "show" -> JsonPrimitive(browser.show())
+            "hide" -> JsonPrimitive(browser.hide())
+            "isVisible" -> JsonPrimitive(browser.isVisible())
+            "waitForUser" -> JsonPrimitive(
+                browser.waitForUser(p.long("timeoutMs", DEFAULT_USER_WAIT_TIMEOUT)),
+            )
             else -> error("Unknown RoCatPage method: $method")
         }
     }
@@ -406,6 +412,10 @@ internal class QuickJsHost(
                 "storageGet" -> return bridge.storageGet(p.str("key"))?.let { JsonPrimitive(it) } ?: JsonNull
                 "storageRemove" -> bridge.storageRemove(p.str("key"))
                 "storageClear" -> bridge.storageClear()
+                "secureSet" -> bridge.secureSet(p.str("key"), p.str("value"))
+                "secureGet" -> return bridge.secureGet(p.str("key"))?.let { JsonPrimitive(it) } ?: JsonNull
+                "secureRemove" -> bridge.secureRemove(p.str("key"))
+                "secureClear" -> bridge.secureClear()
                 "openSettings" -> bridge.openSettings()
                 else -> error("Unknown settings method: $method")
             }
@@ -465,6 +475,7 @@ internal class QuickJsHost(
 
     companion object {
         private const val DEFAULT_PAGE_TIMEOUT = 15_000L
+        private const val DEFAULT_USER_WAIT_TIMEOUT = 5L * 60 * 1000
         private const val MAX_DELAY_MS = 24L * 60 * 60 * 1000
         private const val MAX_RANDOM_BYTES = 1024 * 1024
         private const val MAX_DOM_ELEMENTS = 5_000

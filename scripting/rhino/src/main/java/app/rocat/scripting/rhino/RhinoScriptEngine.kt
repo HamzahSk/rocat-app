@@ -661,6 +661,10 @@ private class RoCatSettingsBridgeObject(
         put("storageGet", this, Fn { args -> runSafeValue(null) { bridge.storageGet(argString(args, 0)) } })
         put("storageRemove", this, Fn { args -> runSafe { bridge.storageRemove(argString(args, 0)) } })
         put("storageClear", this, Fn { runSafe { bridge.storageClear() } })
+        put("secureSet", this, Fn { args -> runSafe { bridge.secureSet(argString(args, 0), argString(args, 1)) } })
+        put("secureGet", this, Fn { args -> runSafeValue(null) { bridge.secureGet(argString(args, 0)) } })
+        put("secureRemove", this, Fn { args -> runSafe { bridge.secureRemove(argString(args, 0)) } })
+        put("secureClear", this, Fn { runSafe { bridge.secureClear() } })
         put("openSettings", this, Fn { runSafe { bridge.openSettings() } })
     }
 
