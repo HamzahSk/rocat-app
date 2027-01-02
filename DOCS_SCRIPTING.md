@@ -114,6 +114,23 @@ async function main() {
 }
 ```
 
+Kontrak header/cookie Response:
+
+- `headers` adalah plain object. Header respons multi-nilai digabung
+  menjadi satu string `"a, b"` — termasuk **semua** `set-cookie` (mis.
+  `XSRF-TOKEN=...; Path=/, session=...; Path=/`). Script yang butuh
+  cookie per nama memecah string itu sendiri (koma hanya pemisah bila
+  diikuti pola `nama=`, agar koma di `Expires=` tidak memecah cookie).
+- Tanpa header `Cookie` manual, cookie jar bersama WebView terpasang
+  otomatis. Bila script mengirim header `Cookie` manual, host
+  menggabungkannya dengan cookie jar untuk URL itu (per hop redirect):
+  cookie jar mengisi nama yang tidak dikirim script, nilai manual menang
+  per nama. Jadi header manual parsial tidak lagi menekan cookie sesi
+  yang hanya ada di jar (termasuk yang diset pada hop redirect).
+- Kegagalan jaringan tidak melempar: Response datang dengan `status: 0`
+  dan field `error` berisi sebabnya. Script wajib mengecek
+  `res.error`/`res.status === 0` sebelum mem-parse `body`.
+
 ### 0.4 Watchdog engine modern
 
 - Batas CPU: eksekusi JS murni terus-menerus tanpa menyerahkan kontrol

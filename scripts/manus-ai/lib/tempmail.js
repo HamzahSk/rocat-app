@@ -9,24 +9,35 @@
  * provider berikut sekali). Tidak ada bypass captcha/Cloudflare: bila
  * provider menantang, error jujur dilempar.
  *
- * CATATAN fetch RoCat: header Cookie manual diteruskan apa adanya, dan
- * set-cookie respons mungkin hanya berupa satu header gabungan. Parser
- * di bawah memecah header gabungan itu secara heuristik (koma di dalam
- * Expires= tidak memecah cookie). TempMail.id mengikat mailbox ke cookie
- * sesi, jadi bila runtime tidak mengembalikan set-cookie sama sekali,
- * pembuatan inbox TempMail.id akan gagal jujur dan fallback
- * generator.email (yang tidak bergantung set-cookie: konteks inbox
- * dibangun dari alamat) yang dipakai. Lihat README paket.
+ * CATATAN fetch RoCat: respons membawa header sebagai plain object;
+ * header multi-nilai (termasuk SEMUA set-cookie) digabung host menjadi
+ * satu string "a, b". Parser di bawah memecah set-cookie gabungan itu
+ * secara heuristik (koma di dalam Expires= tidak memecah cookie).
+ * Header Cookie manual digabung host dengan cookie jar bersama WebView
+ * (nilai manual menang per nama), jadi cookie sesi yang hanya ada di jar
+ * tidak tertekan oleh header manual parsial. Kegagalan jaringan dari host
+ * datang sebagai status 0 + field error — itu dicek eksplisit di sini,
+ * tidak diteruskan ke parser sebagai body kosong.
  *
- * DI: semua fungsi menerima deps { fetchAsync, sleep, now, randomHex,
- * onProgress }. Modul murni CommonJS, bisa di-require Node untuk test.
+ * Timeout: tiap request dibatasi requestTimeoutMs (default 15 dtk,
+ * Promise.race dengan timer DI requestSleep) dan pembuatan inbox via
+ * fallback dibatasi total createTimeoutMs (default 30 dtk) lintas
+ * provider, jadi provider yang menggantung selalu berakhir sebagai error
+ * jelas yang menyebut provider + host + status/sebab, bukan "Running"
+ * tanpa akhir. requestSleep terpisah dari sleep polling OTP: sleep
+ * polling boleh no-op/fake di test dan tidak boleh membuat request
+ * langsung timeout.
+ *
+ * DI: semua fungsi menerima deps { fetchAsync, sleep, requestSleep,
+ * requestTimeoutMs, createTimeoutMs, now, randomHex, onProgress }.
+ * Modul murni CommonJS, bisa di-require Node untuk test.
  */
 
 function TempMailError(code, message, status) {
   var err = new Error(message);
   err.name = 'TempMailError';
   err.code = code;
-  err.status = status || null;
+  err.status = typeof status === 'number' ? status : null;
   return err;
 }
 function fail(code, message, status) { throw TempMailError(code, message, status); }
@@ -133,9 +144,18 @@ function headerValue(headers, name) {
   return null;
 }
 
+// Sebab error dari host/jaringan untuk pesan pengguna: satu baris pendek,
+// tanpa karakter kontrol. Nilai cookie/token tidak pernah ikut.
+function sanitizeCause(value) {
+  var text = String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return text.length > 160 ? text.slice(0, 160) + '…' : text;
+}
+
 function createHttp(deps, base, hostLabel) {
   deps = deps || {};
   var fetchImpl = deps.fetchAsync || deps.fetch || defaultFetchAsync();
+  var host = base.replace(/^https?:\/\//, '');
+  var requestTimeoutMs = clamp(deps.requestTimeoutMs, 15000, 1, 60000);
   var cookies = {};
   Object.assign(cookies, deps.cookies || {});
 
@@ -165,10 +185,54 @@ function createHttp(deps, base, hostLabel) {
     return /Just a moment|Performing security verification|challenge-platform/i.test(String(bodyText).slice(0, 16384));
   }
 
-  // -> { status, text, json|null }
+  // Sisa budget total pembuatan inbox (diisi createInboxWithFallback),
+  // atau null bila request ini di luar jalur pembuatan inbox.
+  function budgetRemainingMs() {
+    if (typeof deps._inboxDeadline !== 'number') return null;
+    var nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
+    return deps._inboxDeadline - nowFn();
+  }
+  function networkError(status, cause) {
+    return TempMailError('TEMPMAIL_NETWORK',
+      hostLabel + ' (' + host + ') tidak dapat dihubungi dari perangkat ini' +
+      ' (status ' + status + (cause ? ': ' + sanitizeCause(cause) : '') + '). Coba lagi sebentar.',
+      status);
+  }
+  function startTimeout(limitMs) {
+    if (typeof deps.requestSleep === 'function') {
+      return { promise: Promise.resolve(deps.requestSleep(limitMs)), cancel: function () {} };
+    }
+    var id = null;
+    var promise = new Promise(function (resolve) { id = setTimeout(resolve, limitMs); });
+    return {
+      promise: promise,
+      cancel: function () { if (id !== null && typeof clearTimeout === 'function') clearTimeout(id); }
+    };
+  }
+  function timeoutError(limitMs, budgetExhausted) {
+    if (budgetExhausted && limitMs <= 0) {
+      return TempMailError('TEMPMAIL_REQUEST_TIMEOUT',
+        hostLabel + ' (' + host + ') kehabisan budget total pembuatan inbox sebelum sempat menjawab (timeout). Coba lagi sebentar.');
+    }
+    return TempMailError('TEMPMAIL_REQUEST_TIMEOUT',
+      hostLabel + ' (' + host + ') tidak menjawab dalam ' + Math.max(1, Math.round(limitMs / 1000)) +
+      ' detik (timeout' + (budgetExhausted ? ', budget total pembuatan inbox habis' : '') +
+      '). Provider berikutnya akan dicoba bila ada, atau coba lagi sebentar.');
+  }
+
+  // -> { status, text, json|null, headers }
+  // Error jaringan host (status 0 / field error), penolakan fetch, dan
+  // timeout selalu jadi TempMailError yang menyebut provider+host+sebab;
+  // tidak pernah lolos ke parser sebagai body kosong.
   function request(path, opts) {
     opts = opts || {};
-    if (!fetchImpl) return Promise.reject(TempMailError('TEMPMAIL_NETWORK', 'fetchAsync tidak tersedia di runtime ini.'));
+    if (!fetchImpl) {
+      return Promise.reject(TempMailError('TEMPMAIL_NETWORK',
+        hostLabel + ' (' + host + '): fetchAsync tidak tersedia di runtime ini (status 0).'));
+    }
+    var remaining = budgetRemainingMs();
+    if (remaining !== null && remaining <= 0) return Promise.reject(timeoutError(0, true));
+    var limitMs = remaining === null ? requestTimeoutMs : Math.min(requestTimeoutMs, remaining);
     var headers = {
       'user-agent': UA,
       'accept-language': 'en-US,en;q=0.9,id;q=0.8',
@@ -183,9 +247,11 @@ function createHttp(deps, base, hostLabel) {
     if (opts.body !== undefined) init.body = opts.body;
     var result;
     try { result = fetchImpl(base + path, init); }
-    catch (e) { return Promise.reject(TempMailError('TEMPMAIL_NETWORK', hostLabel + ' tidak dapat dihubungi dari perangkat ini. Coba lagi sebentar.')); }
-    return Promise.resolve(result).then(function (res) {
+    catch (e) { return Promise.reject(networkError(0, e && (e.code || e.message))); }
+    var responsePromise = Promise.resolve(result).then(function (res) {
       var status = res && typeof res.status === 'number' ? res.status : 0;
+      var hostError = res && res.error != null && String(res.error).trim() !== '' ? String(res.error) : null;
+      if (status === 0 || hostError) throw networkError(status, hostError || 'respons tanpa status HTTP');
       var bodyPromise;
       if (res && typeof res.text === 'function') {
         try { bodyPromise = Promise.resolve(res.text()); } catch (e) { bodyPromise = Promise.resolve(res.body || ''); }
@@ -194,16 +260,31 @@ function createHttp(deps, base, hostLabel) {
         bodyText = bodyText == null ? '' : String(bodyText);
         storeCookies(res && res.headers);
         if (looksLikeChallenge(status, res && res.headers, bodyText)) {
-          fail('TEMPMAIL_CHALLENGE', hostLabel + ' dilindungi tantangan Cloudflare yang tidak dapat dilewati tanpa browser. Provider berikutnya akan dicoba bila ada.', status);
+          fail('TEMPMAIL_CHALLENGE', hostLabel + ' (' + host + ') dilindungi tantangan Cloudflare yang tidak dapat dilewati tanpa browser. Provider berikutnya akan dicoba bila ada.', status);
         }
-        if (status === 429) fail('TEMPMAIL_RATE_LIMITED', hostLabel + ' membatasi permintaan (429). Tunggu sebentar lalu coba lagi.', 429);
+        if (status === 429) fail('TEMPMAIL_RATE_LIMITED', hostLabel + ' (' + host + ') membatasi permintaan (HTTP 429). Tunggu sebentar lalu coba lagi.', 429);
         var json = null;
         try { json = JSON.parse(bodyText); } catch (e) { /* bukan JSON */ }
-        return { status: status, text: bodyText, json: json };
+        return { status: status, text: bodyText, json: json, headers: (res && res.headers) || {} };
       });
     }, function (e) {
       if (e && e.name === 'TempMailError') throw e;
-      fail('TEMPMAIL_NETWORK', hostLabel + ' tidak dapat dihubungi dari perangkat ini (' + (e && (e.code || e.message) || 'jaringan') + '). Coba lagi sebentar.');
+      throw networkError(0, e && (e.code || e.message));
+    });
+    // Balapan timeout: fetch yang menggantung (atau body yang tak kunjung
+    // selesai) kalah dari timer; yang telat diabaikan Promise.race. Timer
+    // bawaan dibatalkan begitu respons menang agar tidak menggantung
+    // proses; requestSleep DI (test) tidak bisa dibatalkan, cukup diabaikan.
+    var timer = startTimeout(limitMs);
+    var timeoutPromise = timer.promise.then(function () {
+      throw timeoutError(limitMs, remaining !== null && remaining <= requestTimeoutMs);
+    });
+    return Promise.race([responsePromise, timeoutPromise]).then(function (value) {
+      timer.cancel();
+      return value;
+    }, function (e) {
+      timer.cancel();
+      throw e;
     });
   }
 
@@ -266,6 +347,39 @@ function componentEmail(component) {
   return typeof email === 'string' ? email.trim().toLowerCase() : null;
 }
 
+// Path redirect yang aman ditampilkan: tanpa query/fragment (bisa berisi
+// token), hanya path same-site; URL eksternal cukup disebut host-nya.
+function safeRedirectPath(value) {
+  var text = sanitizeCause(value);
+  if (!text) return null;
+  var sameSite = text.charAt(0) === '/' && text.charAt(1) !== '/';
+  var ownHost = text.indexOf(TMID_BASE + '/') === 0 || text === TMID_BASE;
+  if (!sameSite && !ownHost) return '(host lain)';
+  var path = ownHost ? text.slice(TMID_BASE.length) || '/' : text;
+  return path.split(/[?#]/)[0].slice(0, 80) || '/';
+}
+function isSessionRedirect(value) {
+  var path = safeRedirectPath(value);
+  return path === '/' || /^\/(login|masuk|auth)(\/|$)/.test(path || '');
+}
+// Bentuk respons Livewire untuk pesan error: hanya struktur (status, ada
+// tidaknya components/snapshot, nama kunci teratas), tidak pernah isi.
+function describeLivewireShape(r) {
+  if (!r.json || typeof r.json !== 'object') {
+    return 'body bukan JSON' + (/^\s*</.test(r.text || '') ? ' (HTML)' : '');
+  }
+  if (Array.isArray(r.json)) return 'JSON array tanpa components';
+  var keys = Object.keys(r.json).filter(function (k) { return /^[A-Za-z0-9_-]{1,32}$/.test(k); }).slice(0, 8);
+  var shape = 'JSON { ' + (keys.join(', ') || '(tanpa kunci)') + ' }';
+  if (!('components' in r.json)) return shape + ' tanpa components';
+  if (!Array.isArray(r.json.components)) return shape + ', components bukan array';
+  if (!r.json.components.length) return shape + ', components kosong';
+  var first = r.json.components[0];
+  if (!first || typeof first !== 'object') return shape + ', components[0] bukan objek';
+  return shape + ', components[0].snapshot bertipe ' +
+    (first.snapshot === null ? 'null' : Array.isArray(first.snapshot) ? 'array' : typeof first.snapshot);
+}
+
 function tempMailIdClient(deps) {
   var http = createHttp(deps, TMID_BASE, 'TempMail.id');
   function openHome() {
@@ -276,7 +390,7 @@ function tempMailIdClient(deps) {
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
     }).then(function (r) {
-      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'TempMail.id menjawab HTTP ' + r.status + ' saat membuka halaman utama.', r.status);
+      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'TempMail.id (temp-mail.id) menjawab HTTP ' + r.status + ' saat membuka halaman utama.', r.status);
       return parseTempMailIdPage(r.text);
     });
   }
@@ -290,24 +404,54 @@ function tempMailIdClient(deps) {
       method: 'POST', body: body,
       headers: { 'content-type': 'application/json', 'x-livewire': '', 'x-csrf-token': csrf, 'x-requested-with': 'XMLHttpRequest' }
     }).then(function (r) {
-      if (r.status === 419) fail('TEMPMAIL_CSRF', 'Sesi Livewire TempMail.id kedaluwarsa (CSRF 419).', 419);
-      if (r.status >= 400) fail('TEMPMAIL_API_ERROR', 'TempMail.id menjawab HTTP ' + r.status + ' saat memproses inbox.', r.status);
-      var raw = r.json && r.json.components && r.json.components[0] && r.json.components[0].snapshot;
-      if (typeof raw !== 'string' || !raw) fail('TEMPMAIL_API_ERROR', 'TempMail.id mengembalikan data komponen yang tidak dikenali.', r.status);
-      var snapshot = null;
-      try { snapshot = JSON.parse(raw); } catch (e) { /* di bawah */ }
-      if (!snapshot || typeof snapshot !== 'object') fail('TEMPMAIL_API_ERROR', 'TempMail.id mengembalikan snapshot komponen yang tidak valid.', r.status);
-      return { raw: raw, snapshot: snapshot };
+      if (r.status === 419) fail('TEMPMAIL_CSRF', 'Sesi Livewire TempMail.id (temp-mail.id) kedaluwarsa (CSRF 419).', 419);
+      var component = r.json && Array.isArray(r.json.components) ? r.json.components[0] : null;
+      var raw = component && component.snapshot;
+      var redirect = (component && component.effects && component.effects.redirect) ||
+        (r.json && r.json.effects && r.json.effects.redirect) ||
+        headerValue(r.headers, 'location');
+      // Sesi hilang di tengah jalan: Livewire menjawab effects.redirect ke
+      // halaman utama/login (kadang components kosong), atau HTTP 3xx
+      // ber-Location. Itu bisa dipulihkan sekali dengan openHome segar,
+      // sama seperti jalur CSRF 419 — pemanggil yang memutuskan retry.
+      if (redirect && isSessionRedirect(redirect) && !(typeof raw === 'string' && raw)) {
+        fail('TEMPMAIL_SESSION_REDIRECT',
+          'Sesi TempMail.id (temp-mail.id) hilang: Livewire mengalihkan ke ' +
+          safeRedirectPath(redirect) + ' (HTTP ' + r.status + ').', r.status);
+      }
+      if (r.status >= 400) {
+        fail('TEMPMAIL_API_ERROR', 'TempMail.id (temp-mail.id) menjawab HTTP ' + r.status + ' saat memproses inbox (' + describeLivewireShape(r) + ').', r.status);
+      }
+      // Varian utama Livewire v3: snapshot string JSON.
+      if (typeof raw === 'string' && raw) {
+        var snapshot = null;
+        try { snapshot = JSON.parse(raw); } catch (e) { /* di bawah */ }
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+          fail('TEMPMAIL_API_ERROR', 'TempMail.id (temp-mail.id) mengembalikan snapshot komponen yang tidak valid (HTTP ' + r.status + ').', r.status);
+        }
+        return { raw: raw, snapshot: snapshot };
+      }
+      // Varian snapshot sudah berupa objek (sebagian deployment/proksi
+      // mengembalikan JSON ter-decode): pakai apa adanya, raw dirakit ulang
+      // untuk panggilan berikutnya.
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return { raw: JSON.stringify(raw), snapshot: raw };
+      }
+      fail('TEMPMAIL_API_ERROR',
+        'TempMail.id (temp-mail.id) mengembalikan data komponen yang tidak dikenali (HTTP ' +
+        r.status + ', ' + describeLivewireShape(r) +
+        (redirect ? ', redirect ke ' + safeRedirectPath(redirect) : '') + ').', r.status);
     });
   }
-  // Satu panggilan komponen; CSRF kedaluwarsa -> muat ulang halaman sekali.
+  // Satu panggilan komponen; CSRF kedaluwarsa / sesi hilang (redirect ke
+  // halaman utama) -> muat ulang halaman sekali lalu ulangi panggilan.
   function callComponent(page, name, opts) {
     var component = page.snapshots[name];
     if (!component) return Promise.reject(TempMailError('TEMPMAIL_API_ERROR', 'Komponen inbox TempMail.id tidak ditemukan.'));
     return livewireUpdate(page.csrf, component, opts).then(function (response) {
       return { page: page, response: response };
     }, function (e) {
-      if (!e || e.code !== 'TEMPMAIL_CSRF') throw e;
+      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT')) throw e;
       return openHome().then(function (refreshed) {
         var rc = refreshed.snapshots[name];
         if (!rc) fail('TEMPMAIL_API_ERROR', 'Komponen inbox TempMail.id tidak ditemukan setelah memuat ulang halaman.');
@@ -391,7 +535,7 @@ function waitForCodeTempMailId(inbox, deps) {
       session.appSnapshot = response.raw;
       return response;
     }, function (e) {
-      if (!e || e.code !== 'TEMPMAIL_CSRF' || !retry) throw e;
+      if (!e || (e.code !== 'TEMPMAIL_CSRF' && e.code !== 'TEMPMAIL_SESSION_REDIRECT') || !retry) throw e;
       return client.openHome().then(function (page) {
         var app = page.snapshots['frontend.app'];
         var appEmail = componentEmail(app);
@@ -436,10 +580,10 @@ function generatorClient(deps) {
   }
   function pageToken() {
     return http.request('/', { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }).then(function (r) {
-      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email menjawab HTTP ' + r.status + ' saat membuka halaman utama.', r.status);
+      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email (generator.email) menjawab HTTP ' + r.status + ' saat membuka halaman utama.', r.status);
       var m = r.text.match(/<meta[^>]*name=["']api-token["'][^>]*>/i);
       var token = m ? (tagAttribute(m[0], 'content') || '').trim() : '';
-      if (!token) fail('TEMPMAIL_API_ERROR', 'Generator.email tidak memberikan token halaman (api-token).');
+      if (!token) fail('TEMPMAIL_API_ERROR', 'Generator.email (generator.email) tidak memberikan token halaman (api-token, HTTP ' + r.status + ').', r.status);
       return token;
     });
   }
@@ -453,7 +597,7 @@ function generatorDomains(deps) {
       headers: { 'x-api-token': token, 'x-requested-with': 'XMLHttpRequest' },
       accept: 'application/json'
     }).then(function (r) {
-      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email menjawab HTTP ' + r.status + ' saat mengambil daftar domain.', r.status);
+      if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email (generator.email) menjawab HTTP ' + r.status + ' saat mengambil daftar domain.', r.status);
       var domains = (Array.isArray(r.json) ? r.json : [])
         .map(function (item) { return typeof item === 'string' ? item : (item && (item.ascii || item.display)); })
         .filter(function (d) { return typeof d === 'string'; })
@@ -500,7 +644,7 @@ function generatorInbox(emailInput, deps) {
   var client = generatorClient(deps || {});
   client.setInboxCookies(email);
   return client.http.request('/inbox1/', { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }).then(function (r) {
-    if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email menjawab HTTP ' + r.status + ' saat membaca inbox.', r.status);
+    if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email (generator.email) menjawab HTTP ' + r.status + ' saat membaca inbox.', r.status);
     return { email: email, messages: parseGeneratorInbox(r.text) };
   });
 }
@@ -516,7 +660,7 @@ function generatorReadMessage(emailInput, linkInput, deps) {
   var client = generatorClient(deps || {});
   client.setInboxCookies(email, link);
   return client.http.request(path, { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }).then(function (r) {
-    if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email menjawab HTTP ' + r.status + ' saat membaca pesan.', r.status);
+    if (r.status < 200 || r.status >= 300) fail('TEMPMAIL_API_ERROR', 'Generator.email (generator.email) menjawab HTTP ' + r.status + ' saat membaca pesan.', r.status);
     var bodyMatch = r.text.match(/<div[^>]*class=["'][^"']*mess_bod[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
     var bodyText = stripHtml(bodyMatch ? bodyMatch[1] : r.text).replace(/\s+\n/g, '\n').trim().slice(0, 8000);
     var subjectMatch = r.text.match(/(?:Subject|Subjek):\s*([^\n<]+)/i);
@@ -565,9 +709,17 @@ function createInboxForProvider(provider, deps) {
 
 // Coba provider berurutan mulai dari startIndex; kegagalan membuat inbox
 // (termasuk challenge/rate-limit provider itu) lanjut ke provider berikut.
+// Total waktu lintas provider dibatasi createTimeoutMs (default 30 dtk):
+// deadline bersama diteruskan ke tiap request, jadi provider pertama yang
+// lambat mengurangi sisa provider berikut dan keseluruhan tidak pernah
+// menggantung tanpa batas.
 // => inbox { email, provider, state, providerIndex }
 function createInboxWithFallback(deps, startIndex) {
-  deps = deps || {};
+  deps = Object.assign({}, deps || {});
+  if (typeof deps._inboxDeadline !== 'number') {
+    var nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
+    deps._inboxDeadline = nowFn() + clamp(deps.createTimeoutMs, 30000, 1, 120000);
+  }
   var index = startIndex || 0;
   if (index >= PROVIDERS.length) {
     return Promise.reject(TempMailError('TEMPMAIL_ALL_FAILED', 'Semua provider temp-mail gagal membuat inbox. Coba lagi nanti.'));

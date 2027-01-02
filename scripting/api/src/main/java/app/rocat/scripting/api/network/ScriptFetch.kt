@@ -6,6 +6,7 @@ import app.rocat.scripting.api.FetchResult
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,6 +33,17 @@ import kotlin.coroutines.resumeWithException
  * instead of silently followed. A denial throws [DomainNotAllowedException] —
  * a policy violation, not a network error — so script code sees a clear error
  * naming the denied host and the manifest permissions.
+ *
+ * Cookies: without a manual `Cookie` header, OkHttp loads the shared jar
+ * (WebView `CookieManager` via `AndroidCookieJar`) itself. OkHttp suppresses
+ * the jar entirely when a manual `Cookie` header is present, so a script
+ * sending a partial manual header (e.g. only the cookies it managed to read
+ * from `set-cookie`) would silently lose the session cookie the jar holds —
+ * including cookies set on redirect hops, which script code never sees.
+ * To keep the shared-login contract, a manual `Cookie` header is therefore
+ * merged with the jar cookies for the request URL (per redirect hop):
+ * jar cookies fill the gaps, the script's explicit value wins per cookie
+ * name. Response cookies are saved into the jar by OkHttp either way.
  */
 suspend fun OkHttpClient.scriptFetch(
     url: String,
@@ -44,7 +56,7 @@ suspend fun OkHttpClient.scriptFetch(
     DomainPolicy.checkUrl(allowedDomains, url, action = "fetch")
     return try {
         if (allowedDomains.isEmpty()) {
-            executeOnce(this, buildScriptRequest(url, method, headers, body, bodyMime))
+            executeOnce(this, buildScriptRequest(url, method, headers, body, bodyMime, cookieJar))
         } else {
             executeWithGuardedRedirects(url, method, headers, body, bodyMime, allowedDomains)
         }
@@ -70,7 +82,15 @@ private suspend fun executeOnce(client: OkHttpClient, request: Request): FetchRe
 private fun Response.toFetchResult(): FetchResult = FetchResult(
     status = code,
     statusText = message,
-    headers = headers.toMultimap().mapValues { (_, values) -> values.firstOrNull() ?: "" },
+    // FetchResult.headers is a flat Map<String, String>, so multi-value
+    // headers are joined in RFC 7230 list form ("a, b"). This matters most
+    // for Set-Cookie: a response commonly sets several cookies (e.g.
+    // XSRF-TOKEN + session) and taking only the first silently drops the
+    // session cookie, breaking every cookie-bound flow in script code.
+    // Scripts split the joined Set-Cookie value themselves (a comma only
+    // separates cookies when followed by "name=", so Expires= dates with
+    // commas survive).
+    headers = headers.toMultimap().mapValues { (_, values) -> values.joinToString(", ") },
     body = body?.string() ?: "",
 )
 
@@ -97,7 +117,7 @@ private suspend fun OkHttpClient.executeWithGuardedRedirects(
     var currentBody = body
     var currentHeaders = headers
     repeat(MAX_REDIRECTS + 1) { hop ->
-        val request = buildScriptRequest(currentUrl, currentMethod, currentHeaders, currentBody, bodyMime)
+        val request = buildScriptRequest(currentUrl, currentMethod, currentHeaders, currentBody, bodyMime, cookieJar)
         val response = noRedirectClient.newCall(request).awaitCancellable()
         val location = response.header("Location")
         val isRedirect = response.code in REDIRECT_CODES && !location.isNullOrBlank()
@@ -150,10 +170,11 @@ private fun buildScriptRequest(
     headers: Map<String, String>,
     body: String?,
     bodyMime: String,
+    cookieJar: CookieJar,
 ): Request {
     val builder = Request.Builder().url(url)
     val headerBuilder = Headers.Builder()
-    headers.forEach { (key, value) ->
+    mergeJarCookies(url, headers, cookieJar).forEach { (key, value) ->
         if (key.isNotBlank() && value.isNotBlank()) headerBuilder.add(key, value)
     }
     builder.headers(headerBuilder.build())
@@ -167,6 +188,55 @@ private fun buildScriptRequest(
         builder.method(verb, requestBody)
     }
     return builder.build()
+}
+
+/**
+ * Merges a script-supplied manual `Cookie` header with the shared jar's
+ * cookies for [url] (see the cookie contract on [scriptFetch]). Headers
+ * without a manual `Cookie` entry are returned untouched so OkHttp's own
+ * jar loading (and its redirect handling) stays in charge. The script's
+ * explicit value wins per cookie name, so a script can still present a
+ * different account's session than the one the WebView holds; jar cookies
+ * only fill names the script did not send. A jar failure never breaks the
+ * request — the manual header is sent as-is.
+ */
+private fun mergeJarCookies(
+    url: String,
+    headers: Map<String, String>,
+    cookieJar: CookieJar,
+): Map<String, String> {
+    val manualKeys = headers.keys.filter { it.equals("Cookie", ignoreCase = true) }
+    if (manualKeys.isEmpty()) return headers
+    val httpUrl = url.toHttpUrlOrNull() ?: return headers
+    val jarCookies = runCatching { cookieJar.loadForRequest(httpUrl) }.getOrDefault(emptyList())
+    if (jarCookies.isEmpty()) return headers
+
+    // name -> "name=value" pair, insertion-ordered, no duplicate names.
+    val merged = LinkedHashMap<String, String>()
+    jarCookies.forEach { cookie -> merged[cookie.name] = "${cookie.name}=${cookie.value}" }
+    manualKeys.forEach { key ->
+        headers[key].orEmpty().split(';').forEach { part ->
+            val pair = part.trim()
+            val name = pair.substringBefore('=').trim()
+            if (pair.contains('=') && name.isNotEmpty()) merged[name] = pair
+        }
+    }
+    if (merged.isEmpty()) return headers
+
+    val result = LinkedHashMap<String, String>()
+    var cookieWritten = false
+    headers.forEach { (key, value) ->
+        if (key.equals("Cookie", ignoreCase = true)) {
+            if (!cookieWritten) {
+                result[key] = merged.values.joinToString("; ")
+                cookieWritten = true
+            }
+            // Further Cookie entries (differing only by case) are folded in above.
+        } else {
+            result[key] = value
+        }
+    }
+    return result
 }
 
 /**

@@ -127,13 +127,19 @@ jangan kirim passphrase lewat jalur yang sama.
   login via paste cookie. Contract browser juga tidak punya `setCookie`,
   jadi saat buat task script mencoba `document.cookie` (hanya bekerja bila
   tidak httpOnly) dan bila WebView belum login, kamu diminta login manual.
-- **TempMail.id mengikat mailbox ke cookie sesi.** Script meneruskan header
-  `Cookie` manual dan memecah header `set-cookie` gabungan secara
-  heuristik (koma di `Expires=` tidak memecah cookie). Bila runtime RoCat
-  tidak mengembalikan `set-cookie` sama sekali, pembuatan inbox
-  TempMail.id gagal jujur dan fallback generator.email yang dipakai —
-  generator.email tidak bergantung set-cookie karena konteks inbox
-  dibangun dari alamatnya.
+- **TempMail.id mengikat mailbox ke cookie sesi.** Host fetch RoCat
+  menggabung semua `set-cookie` respons menjadi satu string dan
+  menggabung header `Cookie` manual script dengan cookie jar bersama
+  WebView (nilai manual menang per nama); script memecah `set-cookie`
+  gabungan secara heuristik (koma di `Expires=` tidak memecah cookie).
+  Pembuatan inbox dibatasi timeout per request 15 detik dan total
+  30 detik lintas provider, dan kegagalan jaringan host (status 0 +
+  `error`) dilaporkan menyebut provider + host + sebab — provider yang
+  menggantung berakhir sebagai error jelas, bukan macet "Running".
+  Sesi Livewire yang hilang (redirect ke halaman utama) dicoba pulih
+  sekali dengan memuat ulang halaman sebelum fallback generator.email
+  (yang tidak bergantung set-cookie karena konteks inbox dibangun dari
+  alamatnya).
 - **Inbox generator.email bersifat publik**: siapa pun yang tahu alamatnya
   bisa membaca isinya. Alamat acak panjang dipakai, tetapi akun hasil
   buat-akun tetap cocoknya untuk task ringan, bukan data sensitif.

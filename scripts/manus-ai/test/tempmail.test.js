@@ -44,7 +44,11 @@ function fakeTempMailId({ failCreate = false, otpAfterPolls = 1 } = {}) {
   const fetchAsync = async (url, init) => {
     calls.push({ url, init });
     if (url === 'https://temp-mail.id/') {
-      return resp(200, tmidPage(createdEmail), { 'set-cookie': 'tmail_session=sess1; Path=/, XSRF-TOKEN=tok; Path=/' });
+      // Bentuk fetch RoCat baru: SEMUA set-cookie digabung satu string,
+      // urutan asli server (XSRF-TOKEN dulu, lalu tmail_session).
+      return resp(200, tmidPage(createdEmail), {
+        'set-cookie': 'XSRF-TOKEN=tok; Expires=Wed, 21 Oct 2027 07:28:00 GMT; Path=/, tmail_session=sess1; Path=/'
+      });
     }
     if (url === 'https://temp-mail.id/livewire/update') {
       const body = JSON.parse(init.body);
@@ -75,8 +79,10 @@ test('TempMail.id: buat inbox (cookie diteruskan) + tunggu OTP', async () => {
   assert.equal(inbox.provider, 'temp-mail-id');
   assert.match(inbox.email, /^tempabcdef0123@(mail\.example\.com|inbox\.example\.org)$/);
   assert.equal(inbox.state.cookies.tmail_session, 'sess1');
+  assert.equal(inbox.state.cookies['XSRF-TOKEN'], 'tok');
   const livewireCall = fake.calls.find(c => c.url.endsWith('/livewire/update'));
   assert.match(livewireCall.init.headers.cookie, /tmail_session=sess1/);
+  assert.match(livewireCall.init.headers.cookie, /XSRF-TOKEN=tok/);
   const code = await tempmail.waitForCode(inbox, deps);
   assert.equal(code, '654321');
 });
@@ -134,4 +140,170 @@ test('OTP timeout jujur', async () => {
   const deps = { fetchAsync: fake.fetchAsync, sleep: noSleep, pollIntervalMs: 50, timeoutMs: 100, now: () => (t += 60), randomHex: () => 'abcdef0123' };
   const inbox = await tempmail.createTempMailIdInbox(deps);
   await assert.rejects(tempmail.waitForCode(inbox, deps), e => e.code === 'TEMPMAIL_TIMEOUT');
+});
+
+/* --- regresi bug live 2027-01-02 (screenshot: TempMail.id "data komponen
+ * tidak dikenali" -> fallback generator.email macet Running) --- */
+
+// Fake TempMail.id yang livewire-nya menjawab varian sesi-hilang:
+// components kosong + effects.redirect ke halaman utama.
+function fakeTempMailIdSessionRedirect({ redirectTimes = Infinity } = {}) {
+  const calls = [];
+  let createdEmail = null;
+  let redirects = 0;
+  const fetchAsync = async (url, init) => {
+    calls.push({ url, init });
+    if (url === 'https://temp-mail.id/') {
+      return resp(200, tmidPage(createdEmail), {
+        'set-cookie': 'XSRF-TOKEN=tok; Path=/, tmail_session=sess1; Path=/'
+      });
+    }
+    if (url === 'https://temp-mail.id/livewire/update') {
+      const body = JSON.parse(init.body);
+      const call = body.components[0].calls[0];
+      if (call && call.method === 'create') {
+        if (redirects < redirectTimes) {
+          redirects++;
+          return resp(200, { components: [], effects: { redirect: 'https://temp-mail.id/' } });
+        }
+        const updates = body.components[0].updates;
+        createdEmail = updates.user + '@' + updates.domain;
+        return resp(200, { components: [{ snapshot: snapshot('frontend.actions', { email: createdEmail }) }] });
+      }
+    }
+    return resp(404, 'tidak ada');
+  };
+  return { fetchAsync, calls };
+}
+
+test('screenshot: livewire tanpa components (redirect sesi) -> retry sekali -> fallback generator sukses', async () => {
+  const tmid = fakeTempMailIdSessionRedirect();
+  const gen = fakeGenerator();
+  const progress = [];
+  const fetchAsync = async (url, init) =>
+    url.startsWith('https://temp-mail.id') ? tmid.fetchAsync(url, init) : gen.fetchAsync(url, init);
+  const inbox = await tempmail.createInboxWithFallback({
+    fetchAsync, sleep: noSleep, randomHex: () => 'aabbccddeeff0011',
+    onProgress: t => progress.push(t)
+  });
+  assert.equal(inbox.provider, 'generator-email');
+  assert.equal(inbox.providerIndex, 1);
+  // openHome awal + satu retry segar setelah redirect sesi, tidak lebih.
+  assert.equal(tmid.calls.filter(c => c.url === 'https://temp-mail.id/').length, 2);
+  assert.ok(progress.some(t => /sesi TempMail\.id \(temp-mail\.id\) hilang/i.test(t) && /mencoba generator-email/.test(t)));
+});
+
+test('redirect sesi sekali lalu pulih: retry openHome membuat inbox TempMail.id', async () => {
+  const tmid = fakeTempMailIdSessionRedirect({ redirectTimes: 1 });
+  const inbox = await tempmail.createTempMailIdInbox({
+    fetchAsync: tmid.fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123'
+  });
+  assert.equal(inbox.provider, 'temp-mail-id');
+  assert.equal(tmid.calls.filter(c => c.url === 'https://temp-mail.id/').length, 3); // awal + retry + verifikasi mailbox
+});
+
+test('livewire snapshot berupa objek diterima', async () => {
+  const tmid = fakeTempMailId({});
+  const fetchAsync = async (url, init) => {
+    const r = await tmid.fetchAsync(url, init);
+    if (url.endsWith('/livewire/update')) {
+      const parsed = JSON.parse(r.body);
+      parsed.components[0].snapshot = JSON.parse(parsed.components[0].snapshot);
+      return resp(200, parsed);
+    }
+    return r;
+  };
+  const inbox = await tempmail.createTempMailIdInbox({
+    fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123'
+  });
+  assert.equal(inbox.provider, 'temp-mail-id');
+});
+
+test('livewire components kosong tanpa redirect: error menyebut status + bentuk', async () => {
+  const fetchAsync = async (url) => {
+    if (url === 'https://temp-mail.id/') return resp(200, tmidPage(null));
+    return resp(200, { components: [] });
+  };
+  await assert.rejects(
+    tempmail.createTempMailIdInbox({ fetchAsync, sleep: noSleep, randomHex: () => 'abcdef0123' }),
+    e => e.code === 'TEMPMAIL_API_ERROR' && /HTTP 200/.test(e.message) &&
+      /components kosong/.test(e.message) && /temp-mail\.id/.test(e.message)
+  );
+});
+
+test('provider fallback menggantung: timeout jelas dalam batas, bukan Running selamanya', async () => {
+  const tmid = fakeTempMailId({ failCreate: true });
+  const fetchAsync = (url, init) =>
+    url.startsWith('https://temp-mail.id') ? tmid.fetchAsync(url, init) : new Promise(() => {});
+  const started = Date.now();
+  await assert.rejects(
+    tempmail.createInboxWithFallback({
+      fetchAsync, sleep: noSleep, randomHex: () => 'aabbccddeeff0011',
+      requestTimeoutMs: 80, createTimeoutMs: 5000
+    }),
+    e => e.code === 'TEMPMAIL_REQUEST_TIMEOUT' &&
+      /Generator\.email \(generator\.email\) tidak menjawab/.test(e.message)
+  );
+  assert.ok(Date.now() - started < 2000, 'timeout harus jauh di bawah batas OkHttp 30 dtk');
+});
+
+test('budget total pembuatan inbox membatasi lintas provider', async () => {
+  const fetchAsync = () => new Promise(() => {}); // kedua provider menggantung
+  const started = Date.now();
+  await assert.rejects(
+    tempmail.createInboxWithFallback({
+      fetchAsync, sleep: noSleep, randomHex: () => 'aabbccddeeff0011',
+      requestTimeoutMs: 5000, createTimeoutMs: 120
+    }),
+    e => e.code === 'TEMPMAIL_REQUEST_TIMEOUT' && /budget total pembuatan inbox/.test(e.message)
+  );
+  assert.ok(Date.now() - started < 2000);
+});
+
+test('requestSleep DI mengendalikan balapan timeout', async () => {
+  await assert.rejects(
+    tempmail.createGeneratorInbox({
+      fetchAsync: () => new Promise(() => {}),
+      requestSleep: () => Promise.resolve(),
+      randomHex: () => '0123456789abcdef'
+    }),
+    e => e.code === 'TEMPMAIL_REQUEST_TIMEOUT' && /generator\.email/.test(e.message)
+  );
+});
+
+test('status 0 + error host tidak lolos ke parser: provider+host+status+sebab', async () => {
+  const hostDown = async () => ({
+    status: 0, ok: false, headers: {}, body: '',
+    error: 'Unable to resolve host', text: () => ''
+  });
+  await assert.rejects(
+    tempmail.createTempMailIdInbox({ fetchAsync: hostDown, sleep: noSleep }),
+    e => e.code === 'TEMPMAIL_NETWORK' && e.status === 0 &&
+      /TempMail\.id \(temp-mail\.id\)/.test(e.message) &&
+      /status 0: Unable to resolve host/.test(e.message)
+  );
+  await assert.rejects(
+    tempmail.generatorDomains({ fetchAsync: hostDown }),
+    e => e.code === 'TEMPMAIL_NETWORK' && e.status === 0 &&
+      /Generator\.email \(generator\.email\)/.test(e.message)
+  );
+  // Status 0 tanpa field error pun error jaringan, bukan body kosong.
+  await assert.rejects(
+    tempmail.generatorDomains({ fetchAsync: async () => resp(0, '') }),
+    e => e.code === 'TEMPMAIL_NETWORK' && /status 0/.test(e.message)
+  );
+});
+
+test('generator pageToken/domains error menyebut host + status', async () => {
+  await assert.rejects(
+    tempmail.generatorDomains({ fetchAsync: async () => resp(503, 'down') }),
+    e => /Generator\.email \(generator\.email\) menjawab HTTP 503/.test(e.message) && e.status === 503
+  );
+  const fetchAsync = async (url) => url === 'https://generator.email/'
+    ? resp(200, '<html><head><meta name="api-token" content="tok-1"></head></html>')
+    : resp(500, 'err');
+  await assert.rejects(
+    tempmail.generatorDomains({ fetchAsync }),
+    e => /generator\.email\) menjawab HTTP 500 saat mengambil daftar domain/.test(e.message) && e.status === 500
+  );
 });
