@@ -5,8 +5,15 @@
  * Fakta Manus (dari roccky_bot): registrasi email+password+kode email di
  * balik Turnstile/hCaptcha, lalu verifikasi nomor HP. Script ini TIDAK
  * membypass captcha/HP dan tidak retry membabi buta saat captcha/rate
- * limit — WebView ditampilkan, user menyelesaikan sendiri, script
- * menunggu (waitForUser) lalu melanjutkan. Task creation websocket
+ * limit. Alur latar: browser dibuka TANPA popup ({show:false}), form
+ * diisi + submit + OTP dipoll otomatis; popup WebView HANYA muncul
+ * saat tantangan (captcha/Cloudflare/HP/OTP manual/login manual).
+ * Setelah user menyelesaikan tantangan, script mendeteksinya sendiri
+ * lewat poll probe (bukan parkir waitForUser — antrean pageAsync
+ * terserialisasi, evaluate poll akan antre di belakangnya), popup
+ * menutup sendiri (hide) dan alur lanjut otomatis. Tombol
+ * Selesai/Batal overlay tetap fallback via lastUserWaitOutcome()/
+ * isVisible() bila host menyediakannya. Task creation websocket
  * tidak terdokumentasi, jadi task dibuat lewat otomasi UI manus.im/app
  * dan dipantau via API (ListSessions/getSessionV2 di manus-api.js).
  *
@@ -15,13 +22,41 @@
  * dilaporkan jujur (dengan screenshot bila browser menyediakannya).
  *
  * DI: createAuth(deps) dengan deps {
- *   openBrowser(url)->Promise<browser>, api (manus-api client),
- *   accounts (accounts store), tempmail (modul tempmail),
- *   fetchAsync, sleep, now, onProgress(text), randomBytes
+ *   openBrowser(url, {show})->Promise<browser>, api (manus-api
+ *   client), accounts (accounts store), tempmail (modul tempmail),
+ *   fetchAsync, sleep, now, onProgress(text), onDiagnostic(event),
+ *   randomBytes, browserOpenTimeoutMs, fillTimeoutMs,
+ *   browserCallTimeoutMs, formWaitMs, challengePollMs,
+ *   captchaWaitMs, phoneWaitMs, browserSleep (timer timeout
+ *   browser; terpisah dari sleep polling agar fake sleep di test
+ *   tidak membuat operasi langsung timeout)
  * }
- * Browser contract: goto/fill/type/click/evaluate/cookies/
- * waitForSelector/waitForUrl/url/screenshot/show/hide/
- * waitForUser(ms)->"done"|"cancelled"|"timeout"/close — semua async.
+ * Browser contract (RoCat.browser host, RoCatBrowserWrapper.kt):
+ * semua async (Promise antrean pageAsync). fill/type/click/
+ * waitForSelector/waitForUrl resolve BOOLEAN — false berarti elemen
+ * tidak ditemukan/timeout, BUKAN throw; goto resolve browser;
+ * evaluate resolve nilai halaman; cookies resolve [{name,value,...}];
+ * url/screenshot resolve string; show/hide resolve boolean;
+ * waitForUser(ms) resolve "done"|"cancelled"|"timeout"; close
+ * resolve true. open(url) = show() lalu goto(url).
+ *
+ * Diagnostik deps.onDiagnostic(event): { type:'manus.step', step,
+ * purpose?, provider?, host?, code?, challenge?, ... } per langkah
+ * (inbox-ready, browser-opening/opened, filling-credentials,
+ * credentials-filled, waiting-captcha/phone/otp/user, popup-shown/
+ * hidden, otp-received, session-found, verifying-api, done, failed,
+ * browser-call-timeout, browser-show/hide-failed). Tidak pernah
+ * berisi email penuh, password, kode OTP, atau cookie. Callback
+ * yang melempar tidak menggagalkan.
+ *
+ * Timeout: openBrowser dibatasi browserOpenTimeoutMs (default 45
+ * dtk) dan pengisian kredensial awal fillTimeoutMs (default 60 dtk)
+ * agar promise host yang tidak pernah settle (antrean pageAsync
+ * macet) gagal berkode jelas, bukan menggantung diam-diam. Panggilan
+ * browser tunggal (fill/click/type/evaluate/cookies/url/show/hide)
+ * dibatasi browserCallTimeoutMs (default 20 dtk). Menunggu user
+ * menyelesaikan tantangan/HP/manual TIDAK dipotong timeout ini —
+ * tetap panjang (captcha 3 mnt, HP/manual 5 mnt) via poll probe.
  */
 
 var manusApi = require('./manus-api');
@@ -57,22 +92,33 @@ var SELECTORS = {
 };
 
 // Probe state halaman: satu evaluate mengembalikan JSON string.
-// Mendeteksi captcha, verifikasi HP, kolom OTP/email/password, teks
-// error yang terlihat, dan apakah sudah masuk /app.
+// Mendeteksi tantangan (diklasifikasikan: cloudflare/turnstile/
+// hcaptcha/recaptcha/captcha), verifikasi HP, kolom OTP/email/
+// password, teks error yang terlihat, dan apakah sudah masuk /app.
 var PROBE_JS = '(function(){' +
   'function vis(el){if(!el)return false;var r=el.getBoundingClientRect();var s=getComputedStyle(el);' +
   'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none";}' +
   'function any(sel){var els=document.querySelectorAll(sel);for(var i=0;i<els.length;i++)if(vis(els[i]))return true;return false;}' +
+  'function anySrc(sub){var els=document.querySelectorAll("iframe");for(var i=0;i<els.length;i++)' +
+  'if(vis(els[i])&&String(els[i].src||"").indexOf(sub)>=0)return true;return false;}' +
   'var text=(document.body?document.body.innerText:"").slice(0,8000);' +
-  'var captcha=any("iframe[src*=\\"turnstile\\"],iframe[src*=\\"hcaptcha\\"],iframe[src*=\\"recaptcha\\"],' +
-  '.cf-turnstile,.h-captcha,[data-sitekey]")||/verify you are human|are you human|buktikan anda manusia/i.test(text);' +
+  'var title=document.title||"";' +
+  'var challenge=null;' +
+  'if(any(".h-captcha")||anySrc("hcaptcha.com"))challenge="hcaptcha";' +
+  'else if(any(".g-recaptcha")||anySrc("google.com/recaptcha")||anySrc("recaptcha.net"))challenge="recaptcha";' +
+  'else if(any(".cf-turnstile")||anySrc("turnstile"))challenge="turnstile";' +
+  'else if(/just a moment/i.test(title)||location.href.indexOf("/cdn-cgi/challenge")>=0||' +
+  'anySrc("challenges.cloudflare.com")||' +
+  '/checking your browser|performing security verification|verify you are human/i.test(text))challenge="cloudflare";' +
+  'else if(any("[data-sitekey]")||/are you human|buktikan anda manusia/i.test(text))challenge="captcha";' +
+  'var captcha=!!challenge;' +
   'var phone=/phone number|nomor (telepon|hp|ponsel)|verify your phone|verifikasi nomor|sms code|kode sms/i.test(text)&&' +
   'any("input[type=\\"tel\\"],input[name*=\\"phone\\" i],input[autocomplete=\\"tel\\"]");' +
   'var otp=any("input[autocomplete=\\"one-time-code\\"],input[name*=\\"code\\" i],input[id*=\\"otp\\" i]")||' +
   '/verification code|kode verifikasi|enter the code|masukkan kode/i.test(text);' +
   'var errEls=document.querySelectorAll("[role=\\"alert\\"],.error,[class*=\\"error\\" i]");var err="";' +
   'for(var i=0;i<errEls.length;i++){if(vis(errEls[i])){err=(errEls[i].innerText||"").trim();if(err)break;}}' +
-  'return JSON.stringify({url:location.href,captcha:captcha,phone:phone,otp:otp,' +
+  'return JSON.stringify({url:location.href,captcha:captcha,challenge:challenge,phone:phone,otp:otp,' +
   'email:any("input[type=\\"email\\"],input[name=\\"email\\"]"),' +
   'password:any("input[type=\\"password\\"]"),' +
   'prompt:any("textarea,div[contenteditable=\\"true\\"]"),' +
@@ -133,67 +179,255 @@ function createAuth(deps) {
   var sleep = deps.sleep || defaultSleep;
   var now = deps.now || Date.now;
   var progress = typeof deps.onProgress === 'function' ? deps.onProgress : function () {};
-  var openBrowser = deps.openBrowser || function (url) {
+  var openBrowser = deps.openBrowser || function (url, options) {
     if (typeof RoCat !== 'undefined' && RoCat.browser && typeof RoCat.browser.open === 'function') {
-      return RoCat.browser.open(url);
+      return RoCat.browser.open(url, options);
     }
     return Promise.reject(AuthError('BROWSER_UNAVAILABLE', 'RoCat.browser tidak tersedia di runtime ini.'));
   };
+  var browserOpenTimeoutMs = deps.browserOpenTimeoutMs || 45000;
+  var fillTimeoutMs = deps.fillTimeoutMs || 60000;
+  var browserCallTimeoutMs = deps.browserCallTimeoutMs || 20000;
+  var formWaitMs = deps.formWaitMs == null ? 15000 : deps.formWaitMs;
+  var challengePollMs = deps.challengePollMs || 1500;
+
+  function diagnostic(step, extra) {
+    if (typeof deps.onDiagnostic !== 'function') return;
+    try {
+      deps.onDiagnostic(Object.assign({ type: 'manus.step', step: step }, extra || {}));
+    } catch (e) { /* diagnostik tidak boleh menggagalkan proses */ }
+  }
+
+  // Race promise dengan batas waktu. Timer native dibersihkan saat
+  // promise settle (tidak menahan proses); deps.browserSleep hanya
+  // untuk test yang ingin mengendalikan timer.
+  function withTimeout(promise, ms, makeError) {
+    if (!ms || ms <= 0) return Promise.resolve(promise);
+    if (typeof deps.browserSleep === 'function') {
+      return Promise.race([
+        Promise.resolve(promise),
+        Promise.resolve(deps.browserSleep(ms)).then(function () { throw makeError(); })
+      ]);
+    }
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () { reject(makeError()); }, ms);
+      Promise.resolve(promise).then(function (v) {
+        clearTimeout(timer); resolve(v);
+      }, function (e) {
+        clearTimeout(timer); reject(e);
+      });
+    });
+  }
+  function callTimeoutError(op, ms) {
+    return AuthError('BROWSER_CALL_TIMEOUT',
+      'Panggilan browser "' + op + '" tidak selesai dalam ' + Math.round(ms / 1000) +
+      ' detik (WebView/antrean browser mungkin macet).');
+  }
+  // Panggilan browser tunggal berbatas waktu; timeout dicatat sebagai
+  // diagnostik lalu dilempar agar pemanggil memutuskan (coba selector
+  // berikut / anggap state kosong / gagal).
+  function browserCall(op, promise, ms) {
+    var limit = ms || browserCallTimeoutMs;
+    return withTimeout(promise, limit, function () {
+      diagnostic('browser-call-timeout', { op: op, timeoutMs: limit });
+      return callTimeoutError(op, limit);
+    });
+  }
+  function invoke(fn) {
+    try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); }
+  }
+
+  // Buka browser berbatas waktu + validasi bentuk objek host.
+  // Default LATAR ({show:false}): popup hanya untuk tantangan/
+  // login manual. Host lama yang belum mengenal opsi mengabaikannya.
+  // Reject host dibungkus berkode jelas (sebab asli disebut), throw
+  // sinkron dari openBrowser juga menjadi rejection, bukan lolos.
+  function openBrowserChecked(url, purpose, options) {
+    var opts = options || { show: false };
+    var host = String(url || '').replace(/^https?:\/\//, '').split('/')[0];
+    diagnostic('browser-opening', { purpose: purpose, host: host, background: opts.show !== true });
+    return withTimeout(invoke(function () { return openBrowser(url, opts); }), browserOpenTimeoutMs, function () {
+      return AuthError('BROWSER_OPEN_TIMEOUT',
+        'Membuka WebView ' + host + ' tidak selesai dalam ' + Math.round(browserOpenTimeoutMs / 1000) +
+        ' detik. Tutup overlay browser bila tampil, lalu coba lagi.');
+    }).then(function (browser) {
+      if (!browser || typeof browser.fill !== 'function' || typeof browser.evaluate !== 'function' ||
+          typeof browser.cookies !== 'function' || typeof browser.waitForUser !== 'function') {
+        fail('BROWSER_UNAVAILABLE', 'RoCat.browser.open tidak mengembalikan objek browser yang lengkap (fill/evaluate/cookies/waitForUser). Perbarui aplikasi RoCat.');
+      }
+      diagnostic('browser-opened', { purpose: purpose, host: host });
+      return browser;
+    }, function (e) {
+      if (e && e.name === 'AuthError') throw e;
+      fail('BROWSER_OPEN_FAILED',
+        'Gagal membuka WebView ' + host + ': ' + ((e && e.message) || String(e)) +
+        '. Pastikan izin browser paket aktif, lalu coba lagi.');
+    });
+  }
+
+  // show() host async: tunggu + catat kegagalan, tapi jangan gagalkan
+  // proses — overlay mungkin sudah tampil dari open().
+  function showBrowser(browser) {
+    if (!browser || typeof browser.show !== 'function') return Promise.resolve();
+    return browserCall('show', invoke(function () { return browser.show(); }))
+      .then(function () {}, function (e) {
+        diagnostic('browser-show-failed', { code: (e && e.code) || 'UNKNOWN' });
+      });
+  }
+  function hideBrowser(browser) {
+    if (!browser || typeof browser.hide !== 'function') return Promise.resolve();
+    return browserCall('hide', invoke(function () { return browser.hide(); }))
+      .then(function () {}, function (e) {
+        diagnostic('browser-hide-failed', { code: (e && e.code) || 'UNKNOWN' });
+      });
+  }
+
+  /*
+   * Tampilkan popup untuk tantangan/manual, lalu deteksi sendiri
+   * penyelesaiannya lewat poll probe + cookie session tiap
+   * challengePollMs — TIDAK parkir di waitForUser (antrean pageAsync
+   * terserialisasi: evaluate poll akan antre di belakangnya).
+   * opts: { challenge, purpose, timeoutMs, isResolved(state) }
+   * Resolve { result: 'auto'|'done'|'cancelled'|'timeout', state }:
+   *  - auto: tantangan hilang 2 poll berurutan, atau state lanjut
+   *    (OTP/HP/prompt/session//app) — popup ditutup sendiri;
+   *  - done/cancelled: tombol Selesai/Batal overlay, terbaca via
+   *    lastUserWaitOutcome()/isVisible() bila host menyediakannya
+   *    (outcome lama sebelum popup tampil tidak dihitung);
+   *  - timeout: batas popup tercapai, popup ditutup.
+   * Popup selalu di-hide sebelum resolve, apa pun hasilnya.
+   */
+  function waitForUserResolution(browser, opts) {
+    opts = opts || {};
+    var timeoutMs = opts.timeoutMs || 3 * 60 * 1000;
+    var deadline = now() + timeoutMs;
+    var clearPolls = 0;
+    var sawVisible = false;
+
+    function outcome() {
+      if (!browser || typeof browser.lastUserWaitOutcome !== 'function') return Promise.resolve(null);
+      return browserCall('lastUserWaitOutcome', invoke(function () {
+        return browser.lastUserWaitOutcome();
+      })).then(function (v) { return v || null; }, function () { return null; });
+    }
+    function visible() {
+      if (!browser || typeof browser.isVisible !== 'function') return Promise.resolve(null);
+      return browserCall('isVisible', invoke(function () {
+        return browser.isVisible();
+      })).then(function (v) { return v === true ? true : (v === false ? false : null); },
+      function () { return null; });
+    }
+    function finish(result, state) {
+      return hideBrowser(browser).then(function () {
+        diagnostic('popup-hidden', {
+          challenge: opts.challenge || null, purpose: opts.purpose || null, result: result
+        });
+        return { result: result, state: state || null };
+      });
+    }
+    function poll(outcomeBefore) {
+      if (now() >= deadline) return finish('timeout', null);
+      return sleep(challengePollMs).then(function () {
+        return outcome().then(function (oc) {
+          return visible().then(function (vis) {
+            if (vis === true) sawVisible = true;
+            // Outcome segar: berubah dari sebelum popup, atau overlay
+            // yang tadi tampil kini tertutup oleh tombol user.
+            var fresh = !!oc && (oc !== outcomeBefore || (sawVisible && vis === false));
+            if (fresh && oc === 'cancelled') return finish('cancelled', null);
+            return sessionCookieFrom(browser).then(function (jar) {
+              // Login manual/task: cookie lama mungkin sudah ada di
+              // WebView sebelum user login — jangan anggap selesai.
+              if (jar && opts.sessionIsResolved !== false) return finish('auto', { session: true });
+              return probe(browser).then(function (state) {
+                var advanced = !!(state.otp || state.phone || state.prompt ||
+                  /manus\.im\/app/.test(state.url || ''));
+                if (opts.isResolved && opts.isResolved(state)) {
+                  clearPolls++;
+                  if (clearPolls >= 2 || advanced) return finish('auto', state);
+                } else {
+                  clearPolls = 0;
+                  if (advanced && opts.advancedIsResolved) return finish('auto', state);
+                }
+                if (fresh && oc === 'done') return finish('done', state);
+                if (now() >= deadline) return finish('timeout', state);
+                return poll(outcomeBefore);
+              });
+            });
+          });
+        });
+      });
+    }
+    return outcome().then(function (outcomeBefore) {
+      diagnostic('popup-shown', { challenge: opts.challenge || null, purpose: opts.purpose || null });
+      return showBrowser(browser).then(function () { return poll(outcomeBefore); });
+    });
+  }
 
   /* ---------- helper browser ---------- */
 
-  function tryFill(browser, selectors, value) {
+  // Host resolve boolean: false / {success:false} = elemen tidak ada.
+  // undefined (fake lama) dianggap sukses.
+  function successOf(res) {
+    if (res === false) return false;
+    if (res && typeof res === 'object' && 'success' in res) return res.success === true;
+    return true;
+  }
+  function trySelectors(browser, op, selectors, value) {
     var chain = Promise.resolve(false);
     selectors.forEach(function (sel) {
       chain = chain.then(function (done) {
         if (done) return true;
-        return Promise.resolve(browser.fill(sel, value)).then(function () { return true; }, function () { return false; });
+        return browserCall(op, invoke(function () {
+          return value === undefined ? browser[op](sel) : browser[op](sel, value);
+        })).then(successOf, function () { return false; });
       });
     });
     return chain;
   }
-  function tryClick(browser, selectors) {
-    var chain = Promise.resolve(false);
-    selectors.forEach(function (sel) {
-      chain = chain.then(function (done) {
-        if (done) return true;
-        return Promise.resolve(browser.click(sel)).then(function () { return true; }, function () { return false; });
-      });
-    });
-    return chain;
-  }
+  function tryFill(browser, selectors, value) { return trySelectors(browser, 'fill', selectors, value); }
+  function tryType(browser, selectors, value) { return trySelectors(browser, 'type', selectors, value); }
+  function tryClick(browser, selectors) { return trySelectors(browser, 'click', selectors); }
   function probe(browser) {
-    return Promise.resolve(browser.evaluate(PROBE_JS)).then(function (raw) {
-      if (raw && typeof raw === 'object') return raw;
-      try { return JSON.parse(String(raw)); } catch (e) { return { url: '', text: '' }; }
-    }, function () { return { url: '', text: '' }; });
+    return browserCall('evaluate', invoke(function () { return browser.evaluate(PROBE_JS); }))
+      .then(function (raw) {
+        if (raw && typeof raw === 'object') return raw;
+        try { return JSON.parse(String(raw)); } catch (e) { return { url: '', text: '' }; }
+      }, function () { return { url: '', text: '' }; });
   }
   function screenshotPath(browser) {
     if (!browser || typeof browser.screenshot !== 'function') return Promise.resolve(null);
-    return Promise.resolve(browser.screenshot()).then(function (p) {
-      return typeof p === 'string' && p ? p : null;
-    }, function () { return null; });
+    // Berbatas pendek: screenshot antre di belakang operasi macet
+    // tidak boleh menahan jalur gagal.
+    return browserCall('screenshot', invoke(function () { return browser.screenshot(); }), 5000)
+      .then(function (p) {
+        return typeof p === 'string' && p ? p : null;
+      }, function () { return null; });
   }
   function closeQuietly(browser) {
     if (!browser || typeof browser.close !== 'function') return Promise.resolve();
-    return Promise.resolve(browser.close()).catch(function () {});
+    return browserCall('close', invoke(function () { return browser.close(); }), 5000)
+      .then(function () {}, function () {});
   }
   function sessionCookieFrom(browser) {
-    return Promise.resolve(browser.cookies()).then(function (cookies) {
-      var jar = manusApi.cookieJar(cookies);
-      return jar.session_id ? jar : null;
-    }, function () { return null; });
+    return browserCall('cookies', invoke(function () { return browser.cookies(); }))
+      .then(function (cookies) {
+        var jar = manusApi.cookieJar(cookies);
+        return jar.session_id ? jar : null;
+      }, function () { return null; });
   }
   function currentUrl(browser, state) {
     if (state && state.url) return Promise.resolve(state.url);
     if (browser && typeof browser.url === 'function') {
-      return Promise.resolve(browser.url()).catch(function () { return ''; });
+      return browserCall('url', invoke(function () { return browser.url(); }))
+        .then(function (u) { return u || ''; }, function () { return ''; });
     }
     return Promise.resolve('');
   }
 
   // Verifikasi cookie via API kredit lalu simpan akun (terenkripsi).
   function verifyAndSave(jar, meta) {
+    diagnostic('verifying-api', { provider: meta.provider || null });
     var cookieString = manusApi.cookieHeader(jar);
     return api.account(cookieString).then(function (account) {
       var entry = accounts.saveAccount({
@@ -234,7 +468,7 @@ function createAuth(deps) {
         });
       }
       return sessionCookieFrom(browser).then(function (jar) {
-        if (jar) return jar;
+        if (jar) { diagnostic('session-found', {}); return jar; }
         return probe(browser).then(function (state) {
           return currentUrl(browser, state).then(function (url) {
             state.url = url || state.url;
@@ -242,7 +476,7 @@ function createAuth(deps) {
               // Sudah di /app tapi cookie belum terbaca; beri jeda sekali.
               return sleep(1500).then(function () {
                 return sessionCookieFrom(browser).then(function (jar2) {
-                  if (jar2) return jar2;
+                  if (jar2) { diagnostic('session-found', {}); return jar2; }
                   return screenshotPath(browser).then(function (shot) {
                     fail('SESSION_NOT_FOUND', 'Sudah masuk ke manus.im/app tapi cookie session_id tidak terbaca dari WebView (mungkin httpOnly dan browser.cookies() tidak mengembalikannya). Gunakan Login via paste cookie.', { screenshot: shot });
                   });
@@ -262,12 +496,17 @@ function createAuth(deps) {
                 });
               }
               phoneWaits++;
-              progress('Manus meminta verifikasi nomor HP. WebView diserahkan ke kamu: masukkan nomor HP, selesaikan verifikasi, lalu tekan Selesai/Done. Script tidak bisa (dan tidak akan) melewati langkah ini.');
-              if (typeof browser.show === 'function') browser.show();
-              return Promise.resolve(browser.waitForUser(opts.phoneWaitMs || 5 * 60 * 1000)).then(function (result) {
-                if (result !== 'done') {
+              diagnostic('waiting-phone', { challenge: 'phone' });
+              progress('Manus meminta verifikasi nomor HP. Popup WebView ditampilkan: masukkan nomor HP dan selesaikan verifikasi — popup menutup sendiri dan proses lanjut otomatis (tombol Selesai tetap bisa dipakai). Script tidak bisa (dan tidak akan) melewati langkah ini.');
+              return waitForUserResolution(browser, {
+                challenge: 'phone', purpose: 'signup',
+                timeoutMs: opts.phoneWaitMs || 5 * 60 * 1000,
+                isResolved: function (s) { return !s.phone; },
+                advancedIsResolved: true
+              }).then(function (res) {
+                if (res.result !== 'auto' && res.result !== 'done') {
                   return screenshotPath(browser).then(function (shot) {
-                    fail('PHONE_VERIFICATION', 'Verifikasi HP belum diselesaikan (' + result + '). Akun mungkin sudah tercipta; selesaikan verifikasi HP di manus.im lalu login dengan email+password tersimpan.', { screenshot: shot });
+                    fail('PHONE_VERIFICATION', 'Verifikasi HP belum diselesaikan (' + res.result + '). Akun mungkin sudah tercipta; selesaikan verifikasi HP di manus.im lalu login dengan email+password tersimpan.', { screenshot: shot });
                   });
                 }
                 return step();
@@ -280,26 +519,39 @@ function createAuth(deps) {
                 });
               }
               captchaWaits++;
-              progress('Captcha terdeteksi. Selesaikan captcha di WebView yang tampil, lalu tekan Selesai/Done. Script tidak membypass captcha.');
-              if (typeof browser.show === 'function') browser.show();
-              return Promise.resolve(browser.waitForUser(opts.captchaWaitMs || 3 * 60 * 1000)).then(function (result) {
-                if (result === 'cancelled') fail('CAPTCHA_CANCELLED', 'Penyelesaian captcha dibatalkan. Proses dihentikan.');
-                if (result === 'timeout') {
+              var challengeKind = state.challenge || 'captcha';
+              diagnostic('waiting-captcha', { attempt: captchaWaits, challenge: challengeKind });
+              progress('Tantangan ' + challengeKind + ' terdeteksi. Popup WebView ditampilkan: selesaikan tantangannya — popup menutup sendiri dan proses lanjut otomatis (tombol Selesai tetap bisa dipakai). Script tidak membypass captcha.');
+              return waitForUserResolution(browser, {
+                challenge: challengeKind, purpose: 'auth',
+                timeoutMs: opts.captchaWaitMs || 3 * 60 * 1000,
+                isResolved: function (s) { return !s.captcha; }
+              }).then(function (res) {
+                if (res.result === 'cancelled') fail('CAPTCHA_CANCELLED', 'Penyelesaian captcha dibatalkan. Proses dihentikan.');
+                if (res.result === 'timeout') {
                   return screenshotPath(browser).then(function (shot) {
-                    fail('CAPTCHA_TIMEOUT', 'Captcha tidak diselesaikan dalam batas waktu. Coba lagi dan selesaikan captcha di WebView.', { screenshot: shot });
+                    fail('CAPTCHA_TIMEOUT', 'Captcha tidak diselesaikan dalam batas waktu. Coba lagi dan selesaikan captcha di popup WebView.', { screenshot: shot });
                   });
                 }
-                // Setelah captcha: kirim form bila tombol submit masih ada.
+                var st = res.state || {};
+                // State sudah lanjut (OTP/HP/session): jangan klik
+                // submit lagi, langsung probe ulang di step berikut.
+                if (st.session || st.otp || st.phone) return step();
+                // Captcha hilang tapi form masih ada: kirim form.
                 return tryClick(browser, SELECTORS.submit).then(function () { return sleep(1200); }).then(step);
               });
             }
             if (state.otp && opts.inbox && !otpSubmitted) {
+              diagnostic('waiting-otp', { source: 'inbox', provider: opts.inbox.provider || null });
               progress('Menunggu kode OTP masuk ke inbox sementara (maks 3 menit)…');
               return tempmail.waitForCode(opts.inbox, Object.assign({}, deps, {
                 timeoutMs: opts.otpTimeoutMs || 180000
               })).then(function (code) {
+                diagnostic('otp-received', {}); // kode tidak pernah dicatat
                 progress('Kode OTP diterima, mengisi otomatis…'); // kode tidak ditampilkan
-                return tryFill(browser, SELECTORS.otp, code).then(function (filled) {
+                return withTimeout(tryFill(browser, SELECTORS.otp, code), fillTimeoutMs, function () {
+                  return AuthError('FILL_TIMEOUT', 'Mengisi kode OTP ke WebView tidak selesai dalam ' + Math.round(fillTimeoutMs / 1000) + ' detik (browser mungkin macet).');
+                }).then(function (filled) {
                   if (!filled) {
                     return screenshotPath(browser).then(function (shot) {
                       fail('SELECTOR_CHANGED', 'Kolom kode OTP tidak ditemukan (selector halaman Manus mungkin berubah). Isi kode dari inbox secara manual di WebView, lalu login lagi.', { screenshot: shot });
@@ -316,10 +568,19 @@ function createAuth(deps) {
               });
             }
             if (state.otp && !opts.inbox) {
-              progress('Manus meminta kode verifikasi email. Isi kode dari email kamu di WebView, lalu tekan Selesai/Done.');
-              if (typeof browser.show === 'function') browser.show();
-              return Promise.resolve(browser.waitForUser(opts.captchaWaitMs || 3 * 60 * 1000)).then(function (result) {
-                if (result !== 'done') fail('OTP_TIMEOUT', 'Kode verifikasi email belum diisi (' + result + '). Proses dihentikan.');
+              diagnostic('waiting-otp', { source: 'user', challenge: 'otp-manual' });
+              progress('Manus meminta kode verifikasi email. Popup WebView ditampilkan: isi kode dari email kamu — popup menutup sendiri setelah kode terkirim (tombol Selesai tetap bisa dipakai).');
+              return waitForUserResolution(browser, {
+                challenge: 'otp-manual', purpose: 'auth',
+                timeoutMs: opts.captchaWaitMs || 3 * 60 * 1000,
+                isResolved: function (s) { return !s.otp; },
+                advancedIsResolved: true
+              }).then(function (res) {
+                if (res.result !== 'auto' && res.result !== 'done') {
+                  fail('OTP_TIMEOUT', 'Kode verifikasi email belum diisi (' + res.result + '). Proses dihentikan.');
+                }
+                var st = res.state || {};
+                if (st.session || !st.otp) return step();
                 return tryClick(browser, SELECTORS.submit).then(function () { return sleep(1200); }).then(step);
               });
             }
@@ -336,25 +597,88 @@ function createAuth(deps) {
   }
 
   function fillCredentials(browser, email, password) {
-    return tryFill(browser, SELECTORS.email, email).then(function (emailFilled) {
+    diagnostic('filling-credentials', {});
+    // Tantangan interstitial (mis. Cloudflare "Just a moment") yang
+    // memblokir form: popup dulu, selesaikan, baru isi di latar.
+    // Widget captcha di samping form (email tetap tampil) TIDAK
+    // memblokir pengisian — popup-nya setelah submit, di driveAuthPage.
+    var clearBlockingChallenge = probe(browser).then(function (state) {
+      if (!state.captcha || state.email) return null;
+      var kind = state.challenge || 'captcha';
+      diagnostic('waiting-captcha', { challenge: kind, phase: 'before-fill' });
+      progress('Tantangan ' + kind + ' memblokir halaman Manus. Popup WebView ditampilkan: selesaikan tantangannya — popup menutup sendiri dan pengisian lanjut otomatis di latar.');
+      return waitForUserResolution(browser, {
+        challenge: kind, purpose: 'auth',
+        timeoutMs: deps.captchaWaitMs || 3 * 60 * 1000,
+        isResolved: function (s) { return !s.captcha; },
+        advancedIsResolved: true
+      }).then(function (res) {
+        if (res.result === 'cancelled') fail('CAPTCHA_CANCELLED', 'Penyelesaian tantangan dibatalkan. Proses dihentikan.');
+        if (res.result === 'timeout') {
+          return screenshotPath(browser).then(function (shot) {
+            fail('CAPTCHA_TIMEOUT', 'Tantangan ' + kind + ' tidak diselesaikan dalam batas waktu. Coba lagi dan selesaikan di popup WebView.', { screenshot: shot });
+          });
+        }
+        return null;
+      });
+    });
+    // SPA Manus mungkin belum merender form saat goto selesai; beri
+    // waktu kolom email muncul sebelum menyimpulkan selector berubah.
+    var waitForm = clearBlockingChallenge.then(function () {
+      if (!(formWaitMs > 0 && typeof browser.waitForSelector === 'function')) return null;
+      return browserCall('waitForSelector',
+        invoke(function () { return browser.waitForSelector(SELECTORS.email[0], formWaitMs); }),
+        formWaitMs + 5000).then(function () {}, function () {});
+    });
+    var filling = waitForm.then(function () {
+      return tryFill(browser, SELECTORS.email, email);
+    }).then(function (emailFilled) {
       if (!emailFilled) {
         return screenshotPath(browser).then(function (shot) {
-          fail('SELECTOR_CHANGED', 'Kolom email tidak ditemukan di halaman Manus (selector mungkin berubah). Gunakan Login manual via WebView.', { screenshot: shot });
+          fail('SELECTOR_CHANGED', 'Kolom email tidak ditemukan di halaman Manus (selector mungkin berubah atau form belum tampil). Gunakan Login manual via WebView.', { screenshot: shot });
         });
       }
-      return tryFill(browser, SELECTORS.password, password).then(function () {
+      return tryFill(browser, SELECTORS.password, password).then(function (passwordFilled) {
         // Sebagian alur menampilkan password setelah email+continue.
         return tryClick(browser, SELECTORS.submit).then(function () { return sleep(1200); }).then(function () {
           return probe(browser).then(function (state) {
             if (state.password) {
-              return tryFill(browser, SELECTORS.password, password).then(function () {
+              return tryFill(browser, SELECTORS.password, password).then(function (filled2) {
+                if (!filled2) {
+                  return screenshotPath(browser).then(function (shot) {
+                    fail('SELECTOR_CHANGED', 'Kolom password tampil tapi tidak bisa diisi (selector halaman Manus mungkin berubah). Gunakan Login manual via WebView.', { screenshot: shot });
+                  });
+                }
+                diagnostic('credentials-filled', { email: true, password: true });
                 return tryClick(browser, SELECTORS.submit);
               });
             }
+            diagnostic('credentials-filled', { email: true, password: passwordFilled === true });
             return null;
           });
         });
       });
+    });
+    // Timeout fill hanya untuk pengisian di latar; menunggu user
+    // menyelesaikan tantangan interstitial tidak dipotong timeout ini.
+    return clearBlockingChallenge.then(function () {
+      return withTimeout(filling, fillTimeoutMs, function () {
+        return AuthError('FILL_TIMEOUT',
+          'Mengisi kredensial ke WebView Manus tidak selesai dalam ' + Math.round(fillTimeoutMs / 1000) +
+          ' detik (browser mungkin macet). Tutup overlay browser bila tampil, lalu coba lagi.');
+      });
+    });
+  }
+
+  // Bungkus operasi publik: diagnostik done/failed (+kode) sekali di
+  // ujung, termasuk kegagalan awal (cooldown/input) dan throw sinkron.
+  function tracked(purpose, fn) {
+    return invoke(fn).then(function (result) {
+      diagnostic('done', { purpose: purpose });
+      return result;
+    }, function (e) {
+      diagnostic('failed', { purpose: purpose, code: (e && e.code) || 'UNKNOWN' });
+      throw e;
     });
   }
 
@@ -363,12 +687,16 @@ function createAuth(deps) {
   function signupAttempt(providerIndex) {
     return tempmail.createInboxWithFallback(Object.assign({}, deps, { onProgress: progress }), providerIndex)
       .then(function (inbox) {
+        diagnostic('inbox-ready', { provider: inbox.provider });
         var password = generatePassword(deps);
         progress('Inbox ' + inbox.provider + ' siap. Membuka halaman daftar Manus…');
-        return Promise.resolve(openBrowser(LOGIN_URL)).then(function (browser) {
+        return openBrowserChecked(LOGIN_URL, 'signup').then(function (browser) {
           var cleanup = function () { return closeQuietly(browser); };
           return fillCredentials(browser, inbox.email, password).then(function () {
-            return driveAuthPage(browser, { inbox: inbox, allowDomainReject: true });
+            return driveAuthPage(browser, {
+              inbox: inbox, allowDomainReject: true,
+              captchaWaitMs: deps.captchaWaitMs, phoneWaitMs: deps.phoneWaitMs
+            });
           }).then(function (jar) {
             progress('Session ditemukan, memverifikasi ke API Manus…');
             return verifyAndSave(jar, {
@@ -394,59 +722,72 @@ function createAuth(deps) {
   }
 
   function createAccount() {
-    if (!accounts) return Promise.reject(AuthError('STORAGE_UNAVAILABLE', 'Penyimpanan akun tidak tersedia.'));
-    var cooldown = accounts.checkCreateCooldown();
-    if (!cooldown.allowed) {
-      var minutes = Math.ceil(cooldown.retryAfterMs / 60000);
-      var message = cooldown.reason === 'success'
-        ? 'Cooldown buat akun: akun terakhir berhasil dibuat kurang dari 1 jam lalu. Coba lagi dalam ±' + minutes + ' menit (login akun yang ada tetap bisa).'
-        : 'Baru saja ada percobaan buat akun. Tunggu ±' + minutes + ' menit sebelum mencoba lagi.';
-      return Promise.reject(AuthError('COOLDOWN', message, { retryAfterMs: cooldown.retryAfterMs }));
-    }
-    accounts.recordAttempt();
-    return signupAttempt(0).then(function (result) {
-      // Cooldown 1 jam HANYA setelah akun tercipta + terverifikasi.
-      accounts.recordSuccessCreate();
-      return result;
+    return tracked('signup', function () {
+      if (!accounts) return Promise.reject(AuthError('STORAGE_UNAVAILABLE', 'Penyimpanan akun tidak tersedia.'));
+      var cooldown = accounts.checkCreateCooldown();
+      if (!cooldown.allowed) {
+        var minutes = Math.ceil(cooldown.retryAfterMs / 60000);
+        var message = cooldown.reason === 'success'
+          ? 'Cooldown buat akun: akun terakhir berhasil dibuat kurang dari 1 jam lalu. Coba lagi dalam ±' + minutes + ' menit (login akun yang ada tetap bisa).'
+          : 'Baru saja ada percobaan buat akun. Tunggu ±' + minutes + ' menit sebelum mencoba lagi.';
+        return Promise.reject(AuthError('COOLDOWN', message, { retryAfterMs: cooldown.retryAfterMs }));
+      }
+      accounts.recordAttempt();
+      return signupAttempt(0).then(function (result) {
+        // Cooldown 1 jam HANYA setelah akun tercipta + terverifikasi.
+        accounts.recordSuccessCreate();
+        return result;
+      });
+      // Gagal: hanya jeda 1 menit dari recordAttempt di atas.
     });
-    // Gagal: hanya jeda 1 menit dari recordAttempt di atas.
   }
 
   /* ---------- login ---------- */
 
   function loginWithPassword(email, password) {
-    email = String(email || '').trim();
-    if (!email || !password) return Promise.reject(AuthError('LOGIN_INPUT', 'Email dan password wajib diisi.'));
-    progress('Membuka halaman login Manus…');
-    return Promise.resolve(openBrowser(LOGIN_URL)).then(function (browser) {
-      return fillCredentials(browser, email, password).then(function () {
-        return driveAuthPage(browser, { inbox: null });
-      }).then(function (jar) {
-        return verifyAndSave(jar, { email: email, password: password, provider: 'password' });
-      }).then(function (result) {
-        return closeQuietly(browser).then(function () { return result; });
-      }, function (e) {
-        return closeQuietly(browser).then(function () { throw e; });
+    return tracked('login', function () {
+      email = String(email || '').trim();
+      if (!email || !password) return Promise.reject(AuthError('LOGIN_INPUT', 'Email dan password wajib diisi.'));
+      progress('Membuka halaman login Manus…');
+      return openBrowserChecked(LOGIN_URL, 'login').then(function (browser) {
+        return fillCredentials(browser, email, password).then(function () {
+          return driveAuthPage(browser, {
+            inbox: null, captchaWaitMs: deps.captchaWaitMs, phoneWaitMs: deps.phoneWaitMs
+          });
+        }).then(function (jar) {
+          return verifyAndSave(jar, { email: email, password: password, provider: 'password' });
+        }).then(function (result) {
+          return closeQuietly(browser).then(function () { return result; });
+        }, function (e) {
+          return closeQuietly(browser).then(function () { throw e; });
+        });
       });
     });
   }
 
   function loginWithCookie(input) {
-    var jar;
-    try { jar = manusApi.parseCookies(input); }
-    catch (e) { return Promise.reject(e); }
-    progress('Memverifikasi cookie ke API Manus…');
-    return verifyAndSave(jar, { provider: 'cookie' });
+    return tracked('cookie-login', function () {
+      var jar;
+      try { jar = manusApi.parseCookies(input); }
+      catch (e) { return Promise.reject(e); }
+      progress('Memverifikasi cookie ke API Manus…');
+      return verifyAndSave(jar, { provider: 'cookie' });
+    });
   }
 
   function loginManual() {
-    progress('Membuka Manus di WebView. Login sendiri (email/Google/dll), lalu tekan Selesai/Done.');
-    return Promise.resolve(openBrowser(LOGIN_URL)).then(function (browser) {
-      if (typeof browser.show === 'function') browser.show();
-      return Promise.resolve(browser.waitForUser(5 * 60 * 1000)).then(function (result) {
-        if (result !== 'done') {
+    return tracked('manual-login', function () {
+    progress('Membuka Manus di WebView. Login sendiri (email/Google/dll) — popup menutup sendiri setelah session terdeteksi, atau tekan Selesai/Done.');
+    return openBrowserChecked(LOGIN_URL, 'manual-login', { show: true }).then(function (browser) {
+      diagnostic('waiting-user', { purpose: 'manual-login' });
+      return waitForUserResolution(browser, {
+        challenge: 'manual-login', purpose: 'manual-login',
+        timeoutMs: 5 * 60 * 1000, sessionIsResolved: false,
+        isResolved: function (s) { return /manus\.im\/app/.test(s.url || ''); }
+      }).then(function (res) {
+        if (res.result !== 'auto' && res.result !== 'done') {
           return closeQuietly(browser).then(function () {
-            fail('LOGIN_CANCELLED', 'Login manual belum selesai (' + result + '). Proses dihentikan.');
+            fail('LOGIN_CANCELLED', 'Login manual belum selesai (' + res.result + '). Proses dihentikan.');
           });
         }
         return sessionCookieFrom(browser).then(function (jar) {
@@ -457,6 +798,7 @@ function createAuth(deps) {
               });
             });
           }
+          diagnostic('session-found', {});
           return verifyAndSave(jar, { provider: 'manual' }).then(function (result2) {
             return closeQuietly(browser).then(function () { return result2; });
           });
@@ -464,6 +806,7 @@ function createAuth(deps) {
       }, function (e) {
         return closeQuietly(browser).then(function () { throw e; });
       });
+    });
     });
   }
 
@@ -498,6 +841,7 @@ function createAuth(deps) {
   }
 
   function createTask(prompt, opts) {
+    return tracked('task', function () {
     opts = opts || {};
     prompt = String(prompt || '').trim();
     if (!prompt) return Promise.reject(AuthError('TASK_INPUT', 'Prompt task kosong.'));
@@ -511,7 +855,7 @@ function createAuth(deps) {
     return api.sessions(cookieString).catch(function () { return []; }).then(function (before) {
       var beforeIds = {};
       before.forEach(function (s) { beforeIds[s.id] = 1; });
-      return Promise.resolve(openBrowser(APP_URL)).then(function (browser) {
+      return openBrowserChecked(APP_URL, 'task').then(function (browser) {
         function finish(value) { return closeQuietly(browser).then(function () { return value; }); }
         function failWith(e) { return closeQuietly(browser).then(function () { throw e; }); }
 
@@ -520,34 +864,39 @@ function createAuth(deps) {
         // halaman login muncul serahkan ke user untuk login manual.
         var setCookieJs = 'document.cookie="session_id=' + String(jar.session_id || '').replace(/["\\]/g, '') +
           '; path=/; domain=.manus.im; secure"; "ok"';
-        return Promise.resolve(browser.evaluate(setCookieJs)).catch(function () { return null; })
+        return browserCall('evaluate', invoke(function () { return browser.evaluate(setCookieJs); }))
+          .catch(function () { return null; })
           .then(function () {
-            return Promise.resolve(browser.goto(APP_URL)).catch(function () { return null; });
+            return browserCall('goto', invoke(function () { return browser.goto(APP_URL); }))
+              .catch(function () { return null; });
           })
           .then(function () { return probe(browser); })
           .then(function (state) {
             if (!state.prompt && (state.email || state.password || /\/login/.test(state.url || ''))) {
-              progress('WebView belum login ke Manus (cookie tersimpan tidak bisa dipasang otomatis). Login manual di WebView, lalu tekan Selesai/Done.');
-              if (typeof browser.show === 'function') browser.show();
-              return Promise.resolve(browser.waitForUser(5 * 60 * 1000)).then(function (result) {
-                if (result !== 'done') fail('LOGIN_CANCELLED', 'Login manual di WebView belum selesai (' + result + '), task tidak dibuat.');
-                return Promise.resolve(browser.goto(APP_URL)).catch(function () { return null; });
+              diagnostic('waiting-user', { purpose: 'task-manual-login' });
+              progress('WebView belum login ke Manus (cookie tersimpan tidak bisa dipasang otomatis). Popup login manual ditampilkan: login di sana — popup menutup sendiri dan task lanjut otomatis (tombol Selesai tetap bisa dipakai).');
+              return waitForUserResolution(browser, {
+                challenge: 'manual-login', purpose: 'task-manual-login',
+                timeoutMs: 5 * 60 * 1000, sessionIsResolved: false,
+                isResolved: function (s) { return !!s.prompt; }
+              }).then(function (res) {
+                if (res.result !== 'auto' && res.result !== 'done') {
+                  fail('LOGIN_CANCELLED', 'Login manual di WebView belum selesai (' + res.result + '), task tidak dibuat.');
+                }
+                return browserCall('goto', invoke(function () { return browser.goto(APP_URL); }))
+                  .catch(function () { return null; });
               });
             }
             return null;
           })
           .then(function () {
-            return tryFill(browser, SELECTORS.prompt, prompt).then(function (filled) {
+            diagnostic('filling-prompt', {});
+            return withTimeout(tryFill(browser, SELECTORS.prompt, prompt), fillTimeoutMs, function () {
+              return AuthError('FILL_TIMEOUT', 'Mengisi prompt task ke WebView tidak selesai dalam ' + Math.round(fillTimeoutMs / 1000) + ' detik (browser mungkin macet).');
+            }).then(function (filled) {
               if (!filled) {
                 // contenteditable sering butuh type, bukan fill.
-                var chain = Promise.resolve(false);
-                SELECTORS.prompt.forEach(function (sel) {
-                  chain = chain.then(function (done) {
-                    if (done) return true;
-                    return Promise.resolve(browser.type(sel, prompt)).then(function () { return true; }, function () { return false; });
-                  });
-                });
-                return chain;
+                return tryType(browser, SELECTORS.prompt, prompt);
               }
               return true;
             });
@@ -600,6 +949,7 @@ function createAuth(deps) {
           })
           .then(finish, failWith);
       });
+    });
     });
   }
 

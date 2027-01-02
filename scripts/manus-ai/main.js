@@ -33,7 +33,11 @@ function deps() {
       accounts: store,
       onProgress: function (text) { log(text); },
       onDiagnostic: function (event) {
-        if (typeof RoCat !== 'undefined' && RoCat.diagnostic) RoCat.diagnostic('TempMail', event);
+        if (typeof RoCat === 'undefined' || !RoCat.diagnostic) return;
+        // Event tempmail.http -> tag TempMail; langkah auth/task
+        // manus.step -> tag Manus. Keduanya tanpa rahasia.
+        var tag = event && event.type === 'manus.step' ? 'Manus' : 'TempMail';
+        RoCat.diagnostic(tag, event);
       }
     });
   }
@@ -133,7 +137,7 @@ function onCreateAccount() {
   var u = ui();
   u.clear();
   u.addText('Buat Akun Manus', 'heading');
-  u.addAlert('Alur: inbox temp-mail (TempMail.id → generator.email) → daftar di WebView Manus. Captcha dan verifikasi nomor HP harus kamu selesaikan sendiri di WebView — script tidak membypass-nya. Kode OTP email diisi otomatis. Inbox generator.email bersifat publik, jadi akun hasil buat-akun cocok untuk task ringan, bukan data sensitif.', 'info');
+  u.addAlert('Alur latar: inbox temp-mail (TempMail.id → generator.email) → daftar Manus di latar (email/password/OTP otomatis, tanpa popup). Popup WebView hanya muncul bila ada captcha/Cloudflare/verifikasi nomor HP untuk kamu selesaikan sendiri — setelah selesai popup menutup sendiri dan proses lanjut otomatis. Script tidak membypass tantangan apa pun. Inbox generator.email bersifat publik, jadi akun hasil buat-akun cocok untuk task ringan, bukan data sensitif.', 'info');
   log('Memulai pembuatan akun…');
   return busy(d.auth.createAccount(), function (result) {
     alertBox('Akun Manus berhasil dibuat & terverifikasi: ' + (result.email || result.entry.email) + ' (kredit: ' + fmtCredits(result.account.totalCredits) + '). Password tersimpan terenkripsi di perangkat.', 'success');
@@ -151,7 +155,7 @@ function onLoginMenu() {
     u.addAlert('Akun aktif (' + (active.meta.email || '-') + ') punya password tersimpan. Tombol "Login Akun Tersimpan" memakainya tanpa menampilkan password.', 'info');
     u.addButton('Login Akun Tersimpan', 'onLoginStored', { variant: 'primary', icon: 'login', width: 'full' });
   }
-  u.addText('Login email + password (captcha manual di WebView):', 'title');
+  u.addText('Login email + password (di latar; popup hanya bila ada captcha):', 'title');
   u.addInput('login_email', 'Email Manus');
   u.addInput('login_password', 'Password Manus');
   u.addButton('Login Email + Password', 'onLoginPassword', { variant: 'primary', icon: 'login', width: 'full' });
@@ -207,7 +211,7 @@ function onCreateTaskMenu() {
   var u = ui();
   u.clear();
   u.addText('Buat Task Manus', 'heading');
-  u.addAlert('Task dibuat lewat otomasi UI manus.im/app di WebView (API task creation Manus tidak terdokumentasi), lalu dipantau via API sampai selesai/berhenti berubah. Bila WebView belum login, kamu diminta login manual dulu.', 'info');
+  u.addAlert('Task dibuat lewat otomasi UI manus.im/app di latar (API task creation Manus tidak terdokumentasi), lalu dipantau via API sampai selesai/berhenti berubah. Popup hanya muncul bila WebView belum login, untuk login manual — setelah itu task lanjut otomatis.', 'info');
   u.addInput('task_prompt', 'Prompt task untuk Manus…');
   u.addButton('Kirim Task', 'onCreateTask', { variant: 'primary', icon: 'send', width: 'full' });
   u.addButton('Kembali', 'onLaunch', { variant: 'text', icon: 'back', width: 'auto' });

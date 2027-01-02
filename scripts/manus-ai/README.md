@@ -11,7 +11,7 @@ manifest.json          id "manus-ai", engine "quickjs", izin domain + browser + 
 main.js                UI (handler global onLaunch, tombol, dll.)
 lib/manus-api.js       klien baca api.manus.im (kredit/model/sesi/task)
 lib/tempmail.js        TempMail.id (Livewire) → generator.email (fallback)
-lib/manus-auth.js      orkestrasi daftar/login/task lewat WebView terlihat
+lib/manus-auth.js      orkestrasi daftar/login/task di latar + popup tantangan
 lib/accounts.js        multi-akun + cooldown + ekspor session
 assets/icon.svg
 README.md              berkas ini (ikut di ZIP)
@@ -37,7 +37,7 @@ Endpoint baca di `api.manus.im`, auth cookie `session_id` (JWT) +
 
 Membuat task lewat API **tidak** dilakukan: task creation web Manus berjalan
 lewat websocket yang protokolnya tidak terdokumentasi. Task dibuat lewat
-otomasi UI `manus.im/app` di WebView terlihat, lalu dipantau via
+otomasi UI `manus.im/app` di WebView latar, lalu dipantau via
 `ListSessions`/`getSessionV2` sampai status terminal atau berhenti berubah.
 
 ### Buat akun
@@ -46,15 +46,18 @@ otomasi UI `manus.im/app` di WebView terlihat, lalu dipantau via
 2. Buat inbox temp-mail: **TempMail.id** dulu, fallback **generator.email**
    bila inbox gagal dibuat.
 3. Password kuat acak dibuat (tidak pernah ditampilkan/dilog).
-4. WebView terlihat membuka halaman login/daftar Manus, email+password
-   diisi otomatis (selector multi-kandidat).
-5. **Captcha** (Turnstile/hCaptcha): WebView ditampilkan, kamu
-   menyelesaikannya sendiri, lalu menekan Selesai/Done. Script tidak
-   membypass captcha dan tidak retry membabi buta saat rate limit.
+4. Browser membuka halaman login/daftar Manus **di latar** (tanpa popup),
+   email+password diisi otomatis (selector multi-kandidat) dan disubmit.
+5. **Tantangan** (captcha Turnstile/hCaptcha/reCAPTCHA, Cloudflare):
+   popup WebView baru ditampilkan, kamu menyelesaikannya sendiri; script
+   mendeteksi tantangan hilang, popup menutup sendiri, dan proses lanjut
+   otomatis (tombol Selesai/Batal tetap fallback). Script tidak membypass
+   captcha dan tidak retry membabi buta saat rate limit.
 6. Kode OTP email ditunggu dari inbox (maks 3 menit) dan diisi otomatis
-   (kode tidak ditampilkan/dilog).
-7. **Verifikasi nomor HP**: proses berhenti dan WebView diserahkan ke kamu
-   dengan instruksi; script menunggu sampai selesai. Tidak ada bypass HP.
+   di latar (kode tidak ditampilkan/dilog).
+7. **Verifikasi nomor HP**: popup WebView ditampilkan untuk kamu
+   selesaikan; setelah terdeteksi selesai, popup menutup dan proses
+   lanjut otomatis. Tidak ada bypass HP.
 8. Cookie `session_id` diambil dari `browser.cookies()`, diverifikasi via
    API kredit, lalu akun disimpan terenkripsi di `RoCat.secureStorage`
    (`email`, `password`, `cookie`, `provider`, `createdAt`).
@@ -72,11 +75,12 @@ Cooldown disimpan di storage biasa dan bertahan melewati logout/hapus akun.
 
 ### Login
 
-- **Email + password** via WebView terlihat (autofill + captcha manual).
+- **Email + password** di latar (autofill; popup hanya bila ada captcha).
 - **Paste cookie**: header Cookie lengkap, baris Netscape, atau nilai
   `session_id` saja; diverifikasi via API sebelum disimpan.
-- **Manual di WebView**: kamu login sendiri, script mengambil cookie
-  setelah kamu menekan Selesai/Done.
+- **Manual di WebView**: popup tampil, kamu login sendiri; script
+  mengambil cookie setelah session terdeteksi atau kamu menekan
+  Selesai/Done.
 - **Akun tersimpan**: memakai password tersimpan akun aktif tanpa
   menampilkannya.
 
